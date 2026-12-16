@@ -462,7 +462,10 @@ impl State {
     /// Applies one semantic observation.
     ///
     /// Updates are infallible and retain stronger facts already learned from
-    /// other event orderings.
+    /// other event orderings. For each of creator UID and executable, the
+    /// known value with the greatest observation timestamp wins across
+    /// creation and creator samples. The first known value applied wins on
+    /// equal timestamps; unknown values never clear a known value.
     pub fn apply(&mut self, event: &Event) {
         match event {
             Event::CreateRuleset(event) => {
@@ -591,6 +594,18 @@ impl State {
                         event.ruleset_id(),
                         event.ruleset_version(),
                     ));
+                }
+            }
+            Event::ObserveDomainCreator(event) => {
+                let state = self.domains.entry(event.domain_id()).or_insert_with(|| {
+                    DomainState::new(event.domain_id(), LifecycleState::Allocated)
+                });
+                let timestamp = event.timestamp();
+                if let Some(uid) = event.creator_uid() {
+                    update_creator_fact(&mut state.creator_uid, timestamp, || uid);
+                }
+                if let Some(exe) = event.creator_exe() {
+                    update_creator_fact(&mut state.creator_exe, timestamp, || exe.clone());
                 }
             }
             Event::DenyAccessFs(event) => {
@@ -1383,6 +1398,69 @@ mod tests {
         assert_eq!(domain.creation_timestamp(), Some(timestamp(30)));
         assert_eq!(domain.creator_uid(), Some(0));
         assert_eq!(domain.creator_exe().unwrap().as_bytes(), b"/new");
+    }
+
+    #[test]
+    fn creator_sample_replays_without_inventing_creation_or_reallocation() {
+        use crate::event::ObserveDomainCreatorEvent;
+
+        let mut state = State::new();
+        let id = DomainId::new(MIN_LANDLOCK_ID).unwrap();
+        let sample = |time| {
+            ObserveDomainCreatorEvent::builder()
+                .timestamp(timestamp(time))
+                .domain_id(id)
+        };
+        let first = Event::ObserveDomainCreator(
+            sample(20)
+                .creator_uid(0)
+                .creator_exe(string(b"/exe"))
+                .build(),
+        );
+        state.apply(&first);
+        state.apply(&first);
+        state.apply(&Event::ObserveDomainCreator(sample(40).build()));
+        let domain = state.domain(id).unwrap();
+        assert_eq!(domain.lifecycle(), LifecycleState::Allocated);
+        assert_eq!(domain.creation_timestamp(), None);
+        assert_eq!(domain.parent(), None);
+        assert_eq!(domain.ruleset(), None);
+        assert_eq!(domain.creator_tgid(), None);
+        assert_eq!(domain.creator_comm(), None);
+        assert_eq!(domain.cumulative_denial_count(), None);
+        assert_eq!(domain.enforcement_event_count(), 0);
+        assert_eq!(domain.creator_uid(), Some(0));
+        assert_eq!(domain.creator_exe().unwrap().as_bytes(), b"/exe");
+
+        state.apply(&Event::FreeDomain(
+            FreeDomainEvent::builder()
+                .timestamp(timestamp(50))
+                .domain_id(id)
+                .denial_count(2)
+                .build(),
+        ));
+        state.apply(&Event::ObserveDomainCreator(
+            sample(30).creator_uid(2).build(),
+        ));
+        state.apply(&Event::CreateDomain(
+            CreateDomainEvent::builder()
+                .timestamp(timestamp(10))
+                .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 1).unwrap())
+                .ruleset_version(0)
+                .domain_id(id)
+                .parent_id(None)
+                .creator_tgid(pid(301))
+                .creator_comm(string(b"creator"))
+                .creator_uid(3)
+                .creator_exe(string(b"/older"))
+                .build(),
+        ));
+        let domain = state.domain(id).unwrap();
+        assert_eq!(domain.lifecycle(), LifecycleState::Deallocated);
+        assert_eq!(domain.creation_timestamp(), Some(timestamp(10)));
+        assert_eq!(domain.cumulative_denial_count(), Some(2));
+        assert_eq!(domain.creator_uid(), Some(2));
+        assert_eq!(domain.creator_exe().unwrap().as_bytes(), b"/exe");
     }
 
     #[test]

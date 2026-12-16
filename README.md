@@ -163,12 +163,13 @@ target, preparation reports `UnsupportedKernel` while retaining the original
 load error as its source.  If diagnosis cannot run or the complete generation is
 present, the authoritative `Load` error is preserved.
 
-Tracepoint attachment is not exclusive.  Each collector loads its own twelve
-program instances and ring-buffer map, and other collectors or tracing tools
-may attach programs to the same tracepoints.  Every attached program runs for
-each occurrence, with no cross-program ordering guarantee.  Multiple collectors
-therefore receive independent event copies and multiply kernel execution,
-memory, links, file descriptors, and independently bounded loss.
+Tracepoint attachment is not exclusive. Each collector loads its own twelve
+program instances, ring-buffer map, and bounded creator cache. Other
+collectors or tracing tools may attach programs to the same tracepoints.
+Every attached program runs for each occurrence, with no cross-program
+ordering guarantee. Multiple collectors therefore receive independent event
+copies and multiply kernel execution, memory, links, file descriptors, and
+independently bounded loss.
 
 `CollectorConfig::default()` returns an inert, reusable configuration without
 loading BPF, allocating channels, or spawning a thread. Use
@@ -225,6 +226,13 @@ privilege removal and can therefore increase such reservation loss.
   event. Access masks preserve all bits and expose known names and unknown bits
   separately. Process and thread IDs are typed, nonzero values; an abstract
   socket peer PID is optional because peer credentials may be unavailable.
+  A denial may be followed by `Event::ObserveDomainCreator`, a best-effort
+  sample of the executable and real UID saved at domain creation. It is not a
+  creation event. A bounded kernel cache suppresses repeated samples in the
+  common case; concurrent denials or cache eviction can repeat an observation.
+  The cache records a kernel submission, not whether the sample contained both
+  fields or reached userspace. Samples share the ring and delivery queue with
+  other observations.
 * `state::State` applies events to reconstruct partial ruleset and domain facts.
   It retains monotonic lifecycle facts and optional operation-specific facts; it
   is not a complete kernel snapshot and does not retain individual denials. It

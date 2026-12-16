@@ -106,6 +106,10 @@ impl Batch {
     }
 
     fn process(&mut self, event: &Event) -> Vec<String> {
+        // Creator-only samples must not change batch domain discovery or counts.
+        if matches!(event, Event::ObserveDomainCreator(_)) {
+            return Vec::new();
+        }
         let affected_domains = affected_domain_ids(event);
         let previous_domains = affected_domains
             .iter()
@@ -504,7 +508,7 @@ mod tests {
         CapturedPath, CreateDomainEvent, DenialContext, DenyAccessFsEvent, DenyAccessNetEvent,
         DenyPtraceEvent, DenyScopeAbstractUnixSocketEvent, DenyScopeSignalEvent,
         EnforceDomainEvent, FreeDomainEvent, FreeRulesetEvent, HierarchySnapshot, KernelTimestamp,
-        ProcessId, ThreadId, MIN_LANDLOCK_ID,
+        ObserveDomainCreatorEvent, ProcessId, ThreadId, MIN_LANDLOCK_ID,
     };
 
     fn timestamp(seconds: u64) -> KernelTimestamp {
@@ -558,6 +562,31 @@ mod tests {
                 .pathname(captured(path))
                 .build(),
         )
+    }
+
+    #[test]
+    fn creator_only_observations_do_not_change_batch_output() {
+        let event = Event::ObserveDomainCreator(
+            ObserveDomainCreatorEvent::builder()
+                .timestamp(timestamp(1))
+                .domain_id(DomainId::new(MIN_LANDLOCK_ID + 0x10).unwrap())
+                .creator_uid(0)
+                .creator_exe(captured(b"/saved/exe"))
+                .build(),
+        );
+        let mut batch = Batch::new();
+        assert!(batch.process(&event).is_empty());
+        assert_eq!(batch.state.domain_count(), 0);
+        let denial = fs(2, 1, b"/path");
+        let mut baseline = Batch::new();
+        assert_eq!(batch.process(&denial), baseline.process(&denial));
+        assert!(batch.process(&event).is_empty());
+        let id = DomainId::new(MIN_LANDLOCK_ID + 0x10).unwrap();
+        let domain = batch.state.domain(id).unwrap();
+        assert_eq!(domain.creator_uid(), None);
+        assert_eq!(domain.creator_exe(), None);
+        let next = fs(3, 1, b"/path");
+        assert_eq!(batch.process(&next), baseline.process(&next));
     }
 
     #[test]

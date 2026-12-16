@@ -1390,6 +1390,57 @@ impl Observation for EnforceDomainEvent {
     }
 }
 
+/// Saved domain creator details sampled while observing a denial.
+///
+/// This does not witness domain creation or identify the task that was
+/// denied. The fields describe the creator at the time of domain creation.
+/// Collection is best-effort: observations can be absent or repeated.
+/// Both values can be unknown even when a sample witnesses the domain.
+///
+/// ```compile_fail
+/// use landlock_observability::event::{KernelTimestamp, ObserveDomainCreatorEvent};
+/// ObserveDomainCreatorEvent::builder()
+///     .timestamp(KernelTimestamp::from_nanoseconds(123))
+///     .build(); // domain ID is required
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct ObserveDomainCreatorEvent {
+    timestamp: KernelTimestamp,
+    domain_id: DomainId,
+    creator_uid: Option<u32>,
+    creator_exe: Option<CapturedPath>,
+}
+typestate_builder!(
+    ObserveDomainCreatorEvent, ObserveDomainCreatorEventBuilder, "A typestate builder for [`ObserveDomainCreatorEvent`].";
+    @optional {
+        creator_uid: u32 => known_creator_uid, "Records the creator's real UID. The invalid Linux UID sentinel leaves it unknown.";
+        creator_exe: CapturedPath => known_creator_exe, "Records the saved executable pathname. An empty path or Landlock's `(null)` marker leaves it unknown.";
+    }
+    timestamp: Timestamp => KernelTimestamp, "Sets the monotonic timestamp of the sample, not the creation time.";
+    domain_id: DomainIdState => DomainId, "Sets the kernel-assigned domain identity.";
+);
+impl ObserveDomainCreatorEvent {
+    /// Returns the domain whose saved creator details were sampled.
+    pub const fn domain_id(&self) -> DomainId {
+        self.domain_id
+    }
+    /// Returns the creator's real UID in the initial user namespace, if captured.
+    pub const fn creator_uid(&self) -> Option<u32> {
+        self.creator_uid
+    }
+    /// Returns the historical executable pathname in the creator's filesystem context, if captured.
+    pub const fn creator_exe(&self) -> Option<&CapturedPath> {
+        self.creator_exe.as_ref()
+    }
+}
+impl sealed::Sealed for ObserveDomainCreatorEvent {}
+impl Observation for ObserveDomainCreatorEvent {
+    fn timestamp(&self) -> KernelTimestamp {
+        self.timestamp
+    }
+}
+
 /// A semantic Landlock observation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -1418,6 +1469,8 @@ pub enum Event {
     FreeRuleset(FreeRulesetEvent),
     /// A domain was enforced on a thread.
     EnforceDomain(EnforceDomainEvent),
+    /// Saved creator details were sampled during a denial.
+    ObserveDomainCreator(ObserveDomainCreatorEvent),
 }
 
 impl sealed::Sealed for Event {}
@@ -1436,6 +1489,7 @@ impl Observation for Event {
             Self::FreeDomain(event) => event.timestamp(),
             Self::FreeRuleset(event) => event.timestamp(),
             Self::EnforceDomain(event) => event.timestamp(),
+            Self::ObserveDomainCreator(event) => event.timestamp(),
         }
     }
 }

@@ -36,7 +36,12 @@ struct bpf_sock_tuple;
 
 /* BPF map type (needed by map definitions). */
 enum bpf_map_type {
+	BPF_MAP_TYPE_LRU_HASH = 9,
 	BPF_MAP_TYPE_RINGBUF = 27,
+};
+
+enum {
+	BPF_NOEXIST = 1,
 };
 
 /*

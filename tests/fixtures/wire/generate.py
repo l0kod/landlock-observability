@@ -126,6 +126,13 @@ def encoded_fixtures(byte_order: str, suffix: str) -> dict[str, bytes]:
     data[28] = 1; data[29] = 0; data[30] = 1
     out[f"12-domain-enforce-{suffix}.bin"] = bytes(data)
 
+    data = record(13, 0xDD0000000000000D, byte_order)
+    u64(data, 16, 0xDE0000000000000D, byte_order)
+    u32(data, 24, 0x01234567, byte_order)
+    data[28] = 1; data[29] = 1
+    fixed(data, 30, 256, b"/bin/creator\xff".ljust(256, b"\0"))
+    out[f"13-domain-creator-{suffix}.bin"] = bytes(data)
+
     return out
 
 

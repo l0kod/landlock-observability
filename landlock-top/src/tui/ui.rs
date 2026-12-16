@@ -1171,7 +1171,8 @@ mod tests {
         DenialContext, DenyAccessFsEvent, DenyAccessNetEvent, DenyPtraceEvent,
         DenyScopeAbstractUnixSocketEvent, DenyScopeSignalEvent, DomainMembership,
         EnforceDomainEvent, FilesystemAccess, FreeDomainEvent, HierarchySnapshot, KernelTimestamp,
-        NetworkAccess, ProcessId, ScopeAccess, ThreadId, MIN_LANDLOCK_ID,
+        NetworkAccess, ObserveDomainCreatorEvent, ProcessId, ScopeAccess, ThreadId,
+        MIN_LANDLOCK_ID,
     };
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1503,6 +1504,64 @@ mod tests {
                 .filter(|c| *c != ' ')
                 .collect::<String>();
             assert!(text.contains("[10]denials=1allocated"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn late_creator_fields_are_shown_without_creation_time() {
+        let mut model = ObservationModel::new();
+        let id = DomainId::new(MIN_LANDLOCK_ID + 7).unwrap();
+        model.observe(&denial(7, 1, 10, 1));
+        let mut app = App::new();
+        app.detail = true;
+        app.selected = Some(RowKind::Domain(id));
+        let details = |app: &mut App, model: &ObservationModel| {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, app, model)).unwrap();
+            let buffer = terminal.backend().buffer();
+            (4..22)
+                .map(|y| {
+                    (33..79)
+                        .filter_map(|x| buffer.cell((x, y)))
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (tab, kind) in [
+            (Tab::Domains, RowKind::Domain(id)),
+            (Tab::Denials, RowKind::DenialDomain(id)),
+        ] {
+            app.set_tab(tab);
+            app.selected = Some(kind);
+            app.detail = true;
+            let before = details(&mut app, &model);
+            for field in ["Creator exe: ?", "Creator UID: ?", "Created: ?"] {
+                assert!(before.iter().any(|row| row.trim() == field), "{before:?}");
+            }
+        }
+
+        model.observe(&Event::ObserveDomainCreator(
+            ObserveDomainCreatorEvent::builder()
+                .timestamp(KernelTimestamp::from_nanoseconds(11))
+                .domain_id(id)
+                .creator_uid(0)
+                .creator_exe(CapturedPath::new(b"/saved/exe".to_vec(), false).unwrap())
+                .build(),
+        ));
+        assert_eq!(model.state.domain(id).unwrap().creation_timestamp(), None);
+        assert_eq!(model.stats.total, 1);
+        for (tab, kind) in [
+            (Tab::Domains, RowKind::Domain(id)),
+            (Tab::Denials, RowKind::DenialDomain(id)),
+        ] {
+            app.set_tab(tab);
+            app.selected = Some(kind);
+            app.detail = true;
+            let after = details(&mut app, &model);
+            for field in ["Creator exe: /saved/exe", "Creator UID: 0", "Created: ?"] {
+                assert!(after.iter().any(|row| row.trim() == field), "{after:?}");
+            }
         }
     }
 

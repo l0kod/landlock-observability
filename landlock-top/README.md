@@ -80,9 +80,11 @@ Domain details show the historical creator command, executable, PID, and UID
 in both Domains and Denials. The PID is the recorded TGID, not a link to a
 live process. The executable is the saved pathname in the creator's
 filesystem context, and the UID is the creator's real UID in the initial
-user namespace. `?` means unknown. `…` means some bytes were omitted during
-capture or shortened for display. In a compact pane, the enforcement warning
-and ruleset shortcut take priority over creator details.
+user namespace. Denials can recover creator details when collection starts
+after domain creation, without recovering the creation time. `?` means
+unknown. `…` means some bytes were omitted during capture or shortened for
+display. In a compact pane, the enforcement warning and ruleset shortcut
+take priority over creator details.
 
 Raw mode, alternate-screen state, and attempted mouse reporting are owned by an
 unwind-safe guard and restored on normal exit, errors, and panic. Mouse rollback
@@ -105,7 +107,9 @@ Standard output is a flushed, line-oriented stream. Changes produced by each
 event are emitted immediately and followed by one `STATS` line. Unchanged
 lifecycle observations do not repeat an identity; a domain is emitted again when
 newly learned facts change its record. Repeated denials emit only a changed
-aggregate count. Events that do not affect this protocol are silent.
+aggregate count. Events that do not affect this protocol are silent. For
+example, batch ignores separate creator samples after delivery, but those
+samples still share collection capacity with batch-visible events.
 Nonterminal malformed-sample and full-output-queue collector errors are warned
 about on standard error and collection continues; terminal polling or
 worker-stop errors end the process.

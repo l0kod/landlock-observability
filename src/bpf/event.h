@@ -28,6 +28,7 @@ enum event_type {
 	EVENT_FREE_DOMAIN,
 	EVENT_FREE_RULESET,
 	EVENT_ENFORCE_DOMAIN,
+	EVENT_OBSERVE_DOMAIN_CREATOR,
 };
 
 struct landlock_observability_event {
@@ -72,6 +73,14 @@ struct landlock_observability_event {
 			char creator_exe[PATH_MAX_LEN];
 			__u8 _tail_pad[6];
 		} create_domain;
+		struct {
+			__u64 domain_id;
+			__u32 uid;
+			__u8 uid_present;
+			__u8 exe_capture;
+			char exe[PATH_MAX_LEN];
+			__u8 _tail_pad[2];
+		} observe_domain_creator;
 		struct {
 			__u64 domain_id;
 			__u32 enforcing_tid;
@@ -194,6 +203,15 @@ _Static_assert(EVENT_DENY_SCOPE_ABSTRACT_UNIX_SOCKET == 9,
 _Static_assert(EVENT_FREE_DOMAIN == 10, "unexpected free-domain kind");
 _Static_assert(EVENT_FREE_RULESET == 11, "unexpected free-ruleset kind");
 _Static_assert(EVENT_ENFORCE_DOMAIN == 12, "unexpected enforce-domain kind");
+_Static_assert(EVENT_OBSERVE_DOMAIN_CREATOR == 13,
+	       "unexpected observe-domain-creator kind");
+ASSERT_FIELD(observe_domain_creator.domain_id, 16, 8);
+ASSERT_FIELD(observe_domain_creator.uid, 24, 4);
+ASSERT_FIELD(observe_domain_creator.uid_present, 28, 1);
+ASSERT_FIELD(observe_domain_creator.exe_capture, 29, 1);
+ASSERT_FIELD(observe_domain_creator.exe, 30, PATH_MAX_LEN);
+ASSERT_FIELD(observe_domain_creator._tail_pad, 286, 2);
+ASSERT_FIELD(observe_domain_creator, 16, 272);
 _Static_assert(sizeof(__u8) == 1, "unexpected __u8 width");
 _Static_assert(sizeof(__u32) == 4, "unexpected __u32 width");
 _Static_assert(sizeof(__u64) == 8, "unexpected __u64 width");

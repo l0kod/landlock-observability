@@ -10,7 +10,7 @@ use crate::event::{
     DenyPtraceEvent, DenyScopeAbstractUnixSocketEvent, DenyScopeSignalEvent, DomainId,
     DomainMembership, EnforceDomainEvent, Event, FilesystemAccess, FreeDomainEvent,
     FreeRulesetEvent, HierarchySnapshot, KernelTimestamp, LandlockId, LandlockIdKind,
-    NetworkAccess, ProcessId, ScopeAccess, ThreadId,
+    NetworkAccess, ObserveDomainCreatorEvent, ProcessId, ScopeAccess, ThreadId,
 };
 
 const RECORD_SIZE: usize = 352;
@@ -33,6 +33,7 @@ const DENY_SCOPE_ABSTRACT_UNIX_SOCKET: u8 = 9;
 const FREE_DOMAIN: u8 = 10;
 const FREE_RULESET: u8 = 11;
 const ENFORCE_DOMAIN: u8 = 12;
+const OBSERVE_DOMAIN_CREATOR: u8 = 13;
 
 /// A malformed private producer record.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -286,10 +287,27 @@ fn denial_context(data: &[u8]) -> Result<DenialContext, DecodeError> {
         .build())
 }
 
-fn creator_exe_at(data: &[u8]) -> Result<Option<CapturedPath>, DecodeError> {
+fn creator_uid_at(data: &[u8], offset: usize) -> Result<Option<u32>, DecodeError> {
+    const FIELD: &str = "creator_uid";
+    let uid = u32_at(data, offset, FIELD)?;
+    const PRESENT: &str = "creator_uid_present";
+    let present = offset
+        .checked_add(4)
+        .ok_or(DecodeError::Field { field: PRESENT })?;
+    match (boolean_at(data, present, PRESENT)?, uid) {
+        (false, 0) => Ok(None),
+        (false, _) | (true, u32::MAX) => Err(DecodeError::Field { field: FIELD }),
+        (true, uid) => Ok(Some(uid)),
+    }
+}
+
+fn creator_exe_at(data: &[u8], offset: usize) -> Result<Option<CapturedPath>, DecodeError> {
     const FIELD: &str = "creator_exe";
-    let value = slice_at(data, 74, PATH_SIZE, FIELD)?;
-    match bytes::<1>(data, 73, "creator_exe_capture")? {
+    let path_offset = offset
+        .checked_add(1)
+        .ok_or(DecodeError::Field { field: FIELD })?;
+    let value = slice_at(data, path_offset, PATH_SIZE, FIELD)?;
+    match bytes::<1>(data, offset, "creator_exe_capture")? {
         [0] if value.iter().all(|byte| *byte == 0) => Ok(None),
         [kind @ (1 | 2)] if value.first().is_some_and(|byte| *byte != 0) => {
             let path: CapturedPath = captured_c_string(value, kind == 2, FIELD)?;
@@ -381,17 +399,12 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
                     "creator_tgid",
                 )?)
                 .creator_comm(command_at(data, 52, "creator_comm")?);
-            let uid = u32_at(data, 68, "creator_uid")?;
-            let builder = match (boolean_at(data, 72, "creator_uid_present")?, uid) {
-                (false, 0) => builder,
-                (false, _) | (true, u32::MAX) => {
-                    return Err(DecodeError::Field {
-                        field: "creator_uid",
-                    });
-                }
-                (true, uid) => builder.creator_uid(uid),
+            let builder = if let Some(uid) = creator_uid_at(data, 68)? {
+                builder.creator_uid(uid)
+            } else {
+                builder
             };
-            let builder = if let Some(exe) = creator_exe_at(data)? {
+            let builder = if let Some(exe) = creator_exe_at(data, 73)? {
                 builder.creator_exe(exe)
             } else {
                 builder
@@ -497,6 +510,25 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
                 .no_new_privs(boolean_at(data, 30, "no_new_privs")?)
                 .build(),
         ),
+        OBSERVE_DOMAIN_CREATOR => {
+            const PADDING: &str = "observe_domain_creator_padding";
+            if slice_at(data, 286, RECORD_SIZE - 286, PADDING)?
+                .iter()
+                .any(|byte| *byte != 0)
+            {
+                return Err(DecodeError::Field { field: PADDING });
+            }
+            let mut builder = ObserveDomainCreatorEvent::builder()
+                .timestamp(timestamp)
+                .domain_id(id(u64_at(data, 16, "domain_id")?, "domain_id")?);
+            if let Some(uid) = creator_uid_at(data, 24)? {
+                builder = builder.creator_uid(uid);
+            }
+            if let Some(exe) = creator_exe_at(data, 29)? {
+                builder = builder.creator_exe(exe);
+            }
+            Event::ObserveDomainCreator(builder.build())
+        }
         _ => return Err(DecodeError::EventKind { value: event_type }),
     };
     Ok(event)
@@ -508,7 +540,7 @@ mod tests {
     use crate::event::{CapturedCommand, Denial, Observation, RulesetId};
 
     #[cfg(target_endian = "little")]
-    const FIXTURES: [&[u8; RECORD_SIZE]; 12] = [
+    const FIXTURES: [&[u8; RECORD_SIZE]; 13] = [
         include_bytes!("../tests/fixtures/wire/01-ruleset-create-little-endian.bin"),
         include_bytes!("../tests/fixtures/wire/02-fs-rule-add-little-endian.bin"),
         include_bytes!("../tests/fixtures/wire/03-network-rule-add-little-endian.bin"),
@@ -521,10 +553,11 @@ mod tests {
         include_bytes!("../tests/fixtures/wire/10-domain-free-little-endian.bin"),
         include_bytes!("../tests/fixtures/wire/11-ruleset-free-little-endian.bin"),
         include_bytes!("../tests/fixtures/wire/12-domain-enforce-little-endian.bin"),
+        include_bytes!("../tests/fixtures/wire/13-domain-creator-little-endian.bin"),
     ];
 
     #[cfg(target_endian = "big")]
-    const FIXTURES: [&[u8; RECORD_SIZE]; 12] = [
+    const FIXTURES: [&[u8; RECORD_SIZE]; 13] = [
         include_bytes!("../tests/fixtures/wire/01-ruleset-create-big-endian.bin"),
         include_bytes!("../tests/fixtures/wire/02-fs-rule-add-big-endian.bin"),
         include_bytes!("../tests/fixtures/wire/03-network-rule-add-big-endian.bin"),
@@ -537,6 +570,7 @@ mod tests {
         include_bytes!("../tests/fixtures/wire/10-domain-free-big-endian.bin"),
         include_bytes!("../tests/fixtures/wire/11-ruleset-free-big-endian.bin"),
         include_bytes!("../tests/fixtures/wire/12-domain-enforce-big-endian.bin"),
+        include_bytes!("../tests/fixtures/wire/13-domain-creator-big-endian.bin"),
     ];
 
     fn captured<K: CapturedBytesOrigin>(
@@ -615,6 +649,7 @@ mod tests {
             Event::FreeDomain(value) => generic_timestamp(value),
             Event::FreeRuleset(value) => generic_timestamp(value),
             Event::EnforceDomain(value) => generic_timestamp(value),
+            Event::ObserveDomainCreator(value) => generic_timestamp(value),
         };
         assert_eq!(generic_timestamp(event), timestamp);
     }
@@ -788,6 +823,14 @@ mod tests {
                     .no_new_privs(true)
                     .build(),
             ),
+            Event::ObserveDomainCreator(
+                ObserveDomainCreatorEvent::builder()
+                    .timestamp(KernelTimestamp::from_nanoseconds(0xDD0000000000000D))
+                    .domain_id(DomainId::new(0xDE0000000000000D).unwrap())
+                    .creator_uid(0x01234567)
+                    .creator_exe(captured(b"/bin/creator\xff", false))
+                    .build(),
+            ),
         ];
 
         for (fixture, expected) in FIXTURES.iter().zip(expected) {
@@ -795,6 +838,71 @@ mod tests {
             assert_eq!(decoded.timestamp(), expected.timestamp());
             assert_eq!(decoded, expected);
         }
+    }
+
+    #[test]
+    fn validates_creator_observation_fields() {
+        let fixture = FIXTURES[12];
+        for (offset, value, field) in [
+            (28, 0, "creator_uid"),
+            (29, 0, "creator_exe"),
+            (44, 1, "creator_exe"),
+            (286, 1, "observe_domain_creator_padding"),
+            (351, 1, "observe_domain_creator_padding"),
+        ] {
+            let mut sample = *fixture;
+            sample[offset] = value;
+            assert_eq!(decode(&sample), Err(DecodeError::Field { field }));
+        }
+        let mut sample = *fixture;
+        sample[16..24].fill(0);
+        assert_eq!(
+            decode(&sample),
+            Err(DecodeError::Id {
+                field: "domain_id",
+                value: 0
+            })
+        );
+        sample = *fixture;
+        sample[28] = 2;
+        assert_eq!(
+            decode(&sample),
+            Err(DecodeError::Boolean {
+                field: "creator_uid_present",
+                value: 2
+            })
+        );
+        sample = *fixture;
+        sample[29] = 2;
+        assert_eq!(
+            decode(&sample),
+            Err(DecodeError::CapturedBytes {
+                field: "creator_exe",
+                source: CapturedBytesError::OmissionRequiresFullCapacity {
+                    length: b"/bin/creator\xff".len(),
+                    capacity: PATH_SIZE,
+                },
+            })
+        );
+        sample = *fixture;
+        sample[24..28].fill(0xff);
+        assert_eq!(
+            decode(&sample),
+            Err(DecodeError::Field {
+                field: "creator_uid"
+            })
+        );
+        sample[24..28].fill(0);
+        let Event::ObserveDomainCreator(event) = decode(&sample).unwrap() else {
+            panic!("expected a creator observation");
+        };
+        assert_eq!(event.creator_uid(), Some(0));
+        sample[24..].fill(0);
+        let Event::ObserveDomainCreator(event) = decode(&sample).unwrap() else {
+            panic!("expected a creator observation");
+        };
+        assert_eq!(event.creator_uid(), None);
+        assert_eq!(event.creator_exe(), None);
     }
 
     fn assert_context(
