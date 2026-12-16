@@ -291,26 +291,53 @@ int BPF_PROG(handle_add_rule_net_port, const struct landlock_ruleset *ruleset,
 	return 0;
 }
 
+static __always_inline void
+capture_creator_details(struct landlock_observability_event *ev,
+			const struct landlock_hierarchy *hierarchy)
+{
+	const struct landlock_details *details =
+		BPF_CORE_READ(hierarchy, details);
+	const char *exe;
+	__u8 omitted = 0;
+	__u32 uid;
+
+	if (!details)
+		return;
+
+	if (!BPF_CORE_READ_INTO(&uid, details, uid)) {
+		ev->create_domain.creator_uid = uid;
+		ev->create_domain.creator_uid_present = 1;
+	}
+
+	/* Use the immutable, variable-length path saved by Landlock. */
+	exe = __builtin_preserve_access_index(&details->exe_path[0]);
+	if (capture_path(ev->create_domain.creator_exe, &omitted, exe))
+		ev->create_domain.creator_exe_capture =
+			omitted ? CREATOR_EXE_TRUNCATED : CREATOR_EXE_COMPLETE;
+}
+
 SEC("tp_btf/landlock_create_domain")
 int BPF_PROG(handle_create_domain, const struct landlock_domain *new_dom,
 	     const struct landlock_ruleset *ruleset)
 {
-	const struct landlock_hierarchy *parent;
+	const struct landlock_hierarchy *hierarchy, *parent;
 	struct landlock_observability_event *ev = alloc_event();
 
 	if (!ev)
 		return 0;
 
+	hierarchy = BPF_CORE_READ(new_dom, hierarchy);
 	ev->timestamp_ns = bpf_ktime_get_ns();
 	ev->type = EVENT_CREATE_DOMAIN;
 	ev->create_domain.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->create_domain.ruleset_version = BPF_CORE_READ(ruleset, version);
-	ev->create_domain.domain_id = BPF_CORE_READ(new_dom, hierarchy, id);
-	parent = BPF_CORE_READ(new_dom, hierarchy, parent);
+	ev->create_domain.domain_id = BPF_CORE_READ(hierarchy, id);
+	parent = BPF_CORE_READ(hierarchy, parent);
 	ev->create_domain.parent_id = parent ? BPF_CORE_READ(parent, id) : 0;
 	ev->create_domain.creator_tgid = bpf_get_current_pid_tgid() >> 32;
 	bpf_get_current_comm(ev->create_domain.creator_comm,
 			     sizeof(ev->create_domain.creator_comm));
+	capture_creator_details(ev, hierarchy);
 
 	submit_event(ev);
 	return 0;

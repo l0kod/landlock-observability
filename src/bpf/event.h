@@ -9,6 +9,12 @@
 #define ABSTRACT_UNIX_SOCKET_NAME_MAX_LEN 107
 #define EVENT_RING_SIZE (256 * 1024)
 
+enum creator_exe_capture {
+	CREATOR_EXE_UNAVAILABLE,
+	CREATOR_EXE_COMPLETE,
+	CREATOR_EXE_TRUNCATED,
+};
+
 enum event_type {
 	EVENT_CREATE_RULESET = 1,
 	EVENT_ADD_RULE_PATH_BENEATH,
@@ -60,7 +66,11 @@ struct landlock_observability_event {
 			__u64 parent_id;
 			__u32 creator_tgid;
 			char creator_comm[TASK_COMM_LEN];
-			__u8 _tail_pad[4];
+			__u32 creator_uid;
+			__u8 creator_uid_present;
+			__u8 creator_exe_capture;
+			char creator_exe[PATH_MAX_LEN];
+			__u8 _tail_pad[6];
 		} create_domain;
 		struct {
 			__u64 domain_id;
@@ -225,7 +235,11 @@ ASSERT_FIELD(create_domain.domain_id, 32, 8);
 ASSERT_FIELD(create_domain.parent_id, 40, 8);
 ASSERT_FIELD(create_domain.creator_tgid, 48, 4);
 ASSERT_FIELD(create_domain.creator_comm, 52, 16);
-ASSERT_FIELD(create_domain._tail_pad, 68, 4);
+ASSERT_FIELD(create_domain.creator_uid, 68, 4);
+ASSERT_FIELD(create_domain.creator_uid_present, 72, 1);
+ASSERT_FIELD(create_domain.creator_exe_capture, 73, 1);
+ASSERT_FIELD(create_domain.creator_exe, 74, 256);
+ASSERT_FIELD(create_domain._tail_pad, 330, 6);
 ASSERT_FIELD(enforce_domain.domain_id, 16, 8);
 ASSERT_FIELD(enforce_domain.enforcing_tid, 24, 4);
 ASSERT_FIELD(enforce_domain.complete, 28, 1);
@@ -275,7 +289,7 @@ ASSERT_FIELD(free_ruleset.ruleset_version, 24, 8);
 ASSERT_FIELD(create_ruleset, 16, 40);
 ASSERT_FIELD(add_rule_path_beneath, 16, 296);
 ASSERT_FIELD(add_rule_net_port, 16, 32);
-ASSERT_FIELD(create_domain, 16, 56);
+ASSERT_FIELD(create_domain, 16, 320);
 ASSERT_FIELD(enforce_domain, 16, 16);
 ASSERT_FIELD(deny_access_fs, 16, 336);
 ASSERT_FIELD(deny_access_net, 16, 80);

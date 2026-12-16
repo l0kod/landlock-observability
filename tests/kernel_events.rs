@@ -9,7 +9,9 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::linux::fs::MetadataExt;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
@@ -696,10 +698,90 @@ fn assert_context(
     assert_ne!(context.cumulative_denial_count(), 0);
 }
 
+fn creator_details_helper() -> Result<(), Box<dyn Error>> {
+    use nix::unistd::{geteuid, getuid, setresuid, Uid};
+
+    let real = getuid();
+    let effective = Uid::from_raw(if real.as_raw() == 65534 { 65533 } else { 65534 });
+    setresuid(real, effective, effective)?;
+    assert_eq!(getuid(), real);
+    assert_eq!(geteuid(), effective);
+    let status = Ruleset::default()
+        .handle_access(AccessFs::ReadDir)?
+        .create()?
+        .restrict_self()?;
+    assert_eq!(status.ruleset, landlock::RulesetStatus::FullyEnforced);
+    Ok(())
+}
+
+fn creator_details_test() -> Result<(), Box<dyn Error>> {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let scratch = PathBuf::from(format!("/tmp/llobs-{}-{timestamp}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    let scratch = Scratch(scratch);
+    let executable = env::current_exe()?;
+    let mut collector = RunningCollector::start(64)?;
+    for size in [255_usize, 256, 257] {
+        let prefix = scratch.0.as_os_str().as_bytes().len() + 1;
+        let path = scratch
+            .0
+            .join("x".repeat(size.checked_sub(prefix).ok_or("scratch path is too long")?));
+        fs::copy(&executable, &path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        let mut child = ProcessGuard(
+            Command::new(&path)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "kernel_events",
+                    "--test-threads",
+                    "1",
+                ])
+                .env("KERNEL_EVENTS_MODE", "creator-details")
+                .stdin(Stdio::null())
+                .spawn()?,
+        );
+        let tgid = child.id();
+        let status = wait_for_exit(&mut child, DEADLINE)?;
+        assert!(
+            status.success(),
+            "creator details helper exited with {status}"
+        );
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!("missing creation event for helper {tgid}").into());
+            }
+            let event = collector.recv_timeout(deadline.duration_since(now))?;
+            if let Event::CreateDomain(event) = event {
+                if event.creator_tgid().get() == tgid {
+                    assert_eq!(event.creator_uid(), Some(nix::unistd::getuid().as_raw()));
+                    let exe = event.creator_exe().expect("missing creator executable");
+                    assert_eq!(
+                        exe.as_bytes(),
+                        &path.as_os_str().as_bytes()[..size.min(256)]
+                    );
+                    assert_eq!(exe.bytes_omitted(), size > 256);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn parent_test() -> Result<(), Box<dyn Error>> {
     let mut collector = RunningCollector::start(4096)?;
     let executable = env::current_exe()?;
-    let mut child = Command::new(executable)
+    let mut child = Command::new(&executable)
         .arg("--ignored")
         .arg("--exact")
         .arg("kernel_events")
@@ -870,6 +952,11 @@ fn parent_test() -> Result<(), Box<dyn Error>> {
                 assert_eq!(value.parent_id(), None);
                 assert_eq!(value.creator_tgid().get(), creator_tgid);
                 assert_eq!(value.creator_comm().as_bytes(), creator_comm);
+                assert_eq!(value.creator_uid(), Some(nix::unistd::getuid().as_raw()));
+                let expected = executable.as_os_str().as_bytes();
+                let captured = value.creator_exe().expect("missing creator executable");
+                assert_eq!(captured.as_bytes(), &expected[..expected.len().min(256)]);
+                assert_eq!(captured.bytes_omitted(), expected.len() > 256);
             }
             ExpectedEventKind::EnforceDomain => {
                 let value = expect_event!(event, kind, EnforceDomain);
@@ -1063,12 +1150,14 @@ fn kernel_events() -> Result<(), Box<dyn Error>> {
         Ok(mode) if mode == "target" => target_helper(false),
         Ok(mode) if mode == "abstract-target" => target_helper(true),
         Ok(mode) if mode == "scenario" => scenario_helper(),
+        Ok(mode) if mode == "creator-details" => creator_details_helper(),
         Ok(mode) if mode == "post-exec" => post_exec_helper(),
         Ok(mode) if mode == "nnp-tsync-1" => no_new_privs_tsync_helper(true),
         Ok(mode) if mode == "nnp-tsync-0" => no_new_privs_tsync_helper(false),
         Ok(mode) => Err(format!("unknown KERNEL_EVENTS_MODE: {mode}").into()),
         Err(env::VarError::NotPresent) => {
             parent_test()?;
+            creator_details_test()?;
             no_new_privs_tsync_test(true)?;
             if !has_cap_sys_admin()? {
                 return Err(

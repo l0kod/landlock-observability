@@ -636,12 +636,14 @@ impl<T> Present<T> {
 macro_rules! typestate_builder_setters {
     (
         $builder:ident;
+        $extra:tt;
         [];
         $field:ident : $state:ident => $value:ty, $setter_doc:literal;
         $($after_field:ident : $after_state:ident => $after_value:ty, $after_doc:literal;)*
     ) => {
         typestate_builder_setters!(
             $builder;
+            $extra;
             [];
             $field : $state => $value, $setter_doc;
             [$($after_field : $after_state => $after_value, $after_doc;)*]
@@ -649,6 +651,7 @@ macro_rules! typestate_builder_setters {
     };
     (
         $builder:ident;
+        [$($extra:ident),*];
         [$($before_field:ident : $before_state:ident),*];
         $field:ident : $state:ident => $value:ty, $setter_doc:literal;
         [$($after_field:ident : $after_state:ident => $after_value:ty, $after_doc:literal;)*]
@@ -665,40 +668,48 @@ macro_rules! typestate_builder_setters {
                     $($before_field,)*
                     $field: _,
                     $($after_field,)*
+                    $($extra,)*
                 } = self;
                 $builder {
                     $($before_field,)*
                     $field: Present(value),
                     $($after_field,)*
+                    $($extra,)*
                 }
             }
         }
 
         typestate_builder_setters!(
             @next $builder;
+            [$($extra),*];
             [$($before_field : $before_state,)* $field : $state];
             [$($after_field : $after_state => $after_value, $after_doc;)*]
         );
     };
     (
         @next $builder:ident;
+        $extra:tt;
         [$($before:tt)*];
         [$field:ident : $state:ident => $value:ty, $setter_doc:literal;
          $($after:tt)*]
     ) => {
         typestate_builder_setters!(
             $builder;
+            $extra;
             [$($before)*];
             $field : $state => $value, $setter_doc;
             [$($after)*]
         );
     };
-    (@next $builder:ident; [$($before:tt)*]; []) => {};
+    (@next $builder:ident; $extra:tt; [$($before:tt)*]; []) => {};
 }
 
 macro_rules! typestate_builder {
     (
         $target:ident, $builder:ident, $builder_doc:literal;
+        $(@optional {
+            $($optional:ident: $optional_type:ty => $capture:path, $optional_doc:literal;)+
+        })?
         $($field:ident : $state:ident => $value:ty, $setter_doc:literal;)+
     ) => {
         #[doc = $builder_doc]
@@ -709,29 +720,43 @@ macro_rules! typestate_builder {
         #[derive(Clone, Debug, Eq, PartialEq)]
         #[non_exhaustive]
         pub struct $builder<$($state = Missing),+> {
-            $($field: $state),+
+            $($field: $state,)+
+            $($($optional: Option<$optional_type>,)+)?
         }
 
         impl $target {
             /// Returns an argument-free builder for this value.
             pub fn builder() -> $builder {
                 $builder {
-                    $($field: Missing),+
+                    $($field: Missing,)+
+                    $($($optional: None,)+)?
                 }
             }
         }
 
         typestate_builder_setters!(
             $builder;
+            [$($($optional),+)?];
             [];
             $($field : $state => $value, $setter_doc;)+
         );
+
+        impl<$($state),+> $builder<$($state),+> {
+            $($(
+                #[doc = $optional_doc]
+                pub fn $optional(mut self, value: $optional_type) -> Self {
+                    self.$optional = $capture(value);
+                    self
+                }
+            )+)?
+        }
 
         impl $builder<$(Present<$value>),+> {
             /// Builds the value after every required field has been supplied.
             pub fn build(self) -> $target {
                 $target {
-                    $($field: self.$field.into_inner()),+
+                    $($field: self.$field.into_inner(),)+
+                    $($($optional: self.$optional,)+)?
                 }
             }
         }
@@ -933,9 +958,15 @@ pub struct CreateDomainEvent {
     parent_id: Option<DomainId>,
     creator_tgid: ProcessId,
     creator_comm: CapturedCommand,
+    creator_uid: Option<u32>,
+    creator_exe: Option<CapturedPath>,
 }
 typestate_builder!(
     CreateDomainEvent, CreateDomainEventBuilder, "A typestate builder for [`CreateDomainEvent`].";
+    @optional {
+        creator_uid: u32 => known_creator_uid, "Records the creator's real UID in the initial user namespace at creation. The invalid Linux UID sentinel (`u32::MAX`) leaves it unknown.";
+        creator_exe: CapturedPath => known_creator_exe, "Records the saved executable pathname at creation. An empty path or Landlock's `(null)` marker leaves it unknown.";
+    }
     timestamp: Timestamp => KernelTimestamp, "Sets the monotonic kernel timestamp.";
     ruleset_id: RulesetIdState => RulesetId, "Sets the kernel-assigned ruleset identity.";
     ruleset_version: RulesetVersion => u64, "Sets the ruleset version frozen into the domain.";
@@ -944,6 +975,15 @@ typestate_builder!(
     creator_tgid: CreatorTgid => ProcessId, "Sets the process ID of the domain creator.";
     creator_comm: CreatorComm => CapturedCommand, "Sets the captured command of the domain creator.";
 );
+fn known_creator_uid(uid: u32) -> Option<u32> {
+    (uid != u32::MAX).then_some(uid)
+}
+
+fn known_creator_exe(path: CapturedPath) -> Option<CapturedPath> {
+    // Landlock stores this literal when the creator has no exe file.
+    (!path.as_bytes().is_empty() && path.as_bytes() != b"(null)").then_some(path)
+}
+
 impl CreateDomainEvent {
     /// Returns the kernel-assigned ruleset identity.
     pub const fn ruleset_id(&self) -> RulesetId {
@@ -968,6 +1008,17 @@ impl CreateDomainEvent {
     /// Returns the command name of the task that created the domain.
     pub const fn creator_comm(&self) -> &CapturedCommand {
         &self.creator_comm
+    }
+    /// Returns the creator's real UID in the initial user namespace at creation, if captured.
+    pub const fn creator_uid(&self) -> Option<u32> {
+        self.creator_uid
+    }
+    /// Returns the saved executable pathname at domain creation, if captured.
+    ///
+    /// This is a historical path in the creator's filesystem context, not a
+    /// file identity or the executable currently associated with the PID.
+    pub const fn creator_exe(&self) -> Option<&CapturedPath> {
+        self.creator_exe.as_ref()
     }
 }
 impl sealed::Sealed for CreateDomainEvent {}

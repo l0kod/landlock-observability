@@ -81,6 +81,9 @@ def encoded_fixtures(byte_order: str, suffix: str) -> dict[str, bytes]:
     u64(data, 16, 0xA400000000000004, byte_order); u64(data, 24, 0x4500000445000004, byte_order)
     u64(data, 32, 0xD400000000000004, byte_order); u64(data, 40, 0, byte_order)
     u32(data, 48, 0x56000004, byte_order); fixed(data, 52, 16, b"15-byte-command\0")
+    u32(data, 68, 0x67001234, byte_order)
+    data[72] = 1; data[73] = 1
+    fixed(data, 74, 256, b"/fixture/creator\xff".ljust(256, b"\0"))
     out[f"04-domain-create-{suffix}.bin"] = bytes(data)
 
     data = record(5, 0x5500000000000005, byte_order); denial(data, 5, 1, 0, byte_order)

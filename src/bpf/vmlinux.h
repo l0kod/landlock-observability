@@ -47,7 +47,9 @@ enum bpf_map_type {
 
 struct landlock_details {
 	struct pid *pid;
+	__u32 uid;
 	char comm[16];
+	char exe_path[];
 } __attribute__((preserve_access_index));
 
 struct atomic64 {

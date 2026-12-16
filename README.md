@@ -140,7 +140,11 @@ tracing events, BPF ring buffers, and usable vmlinux BTF, conventionally exposed
 `CONFIG_SECURITY_LANDLOCK`, `CONFIG_BPF`, `CONFIG_BPF_SYSCALL`,
 `CONFIG_PERF_EVENTS`, `CONFIG_BPF_EVENTS`, `CONFIG_TRACING`, and
 `CONFIG_DEBUG_INFO_BTF`.  The `tp_btf` attachment type lets the BPF verifier
-validate each callback signature against this target BTF during load.
+validate each callback signature against this target BTF during load. The
+private Landlock types used by the programs must also be relocatable. In
+particular, creator details require the saved real UID and executable path
+members of `landlock_details`; a per-event read failure is not a fallback for
+missing BTF members at load time.
 
 The collecting process must be allowed to load BPF programs and attach tracing
 programs—typically by running as root or with `CAP_BPF` and `CAP_PERFMON`—and

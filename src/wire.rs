@@ -5,12 +5,12 @@ use std::fmt;
 
 use crate::event::{
     AddRuleNetPortEvent, AddRulePathBeneathEvent, BlockerType, CapturedAbstractUnixSocketName,
-    CapturedBytes, CapturedBytesError, CapturedBytesOrigin, CapturedCommand, CreateDomainEvent,
-    CreateRulesetEvent, DenialContext, DenyAccessFsEvent, DenyAccessNetEvent, DenyPtraceEvent,
-    DenyScopeAbstractUnixSocketEvent, DenyScopeSignalEvent, DomainId, DomainMembership,
-    EnforceDomainEvent, Event, FilesystemAccess, FreeDomainEvent, FreeRulesetEvent,
-    HierarchySnapshot, KernelTimestamp, LandlockId, LandlockIdKind, NetworkAccess, ProcessId,
-    ScopeAccess, ThreadId,
+    CapturedBytes, CapturedBytesError, CapturedBytesOrigin, CapturedCommand, CapturedPath,
+    CreateDomainEvent, CreateRulesetEvent, DenialContext, DenyAccessFsEvent, DenyAccessNetEvent,
+    DenyPtraceEvent, DenyScopeAbstractUnixSocketEvent, DenyScopeSignalEvent, DomainId,
+    DomainMembership, EnforceDomainEvent, Event, FilesystemAccess, FreeDomainEvent,
+    FreeRulesetEvent, HierarchySnapshot, KernelTimestamp, LandlockId, LandlockIdKind,
+    NetworkAccess, ProcessId, ScopeAccess, ThreadId,
 };
 
 const RECORD_SIZE: usize = 352;
@@ -286,6 +286,26 @@ fn denial_context(data: &[u8]) -> Result<DenialContext, DecodeError> {
         .build())
 }
 
+fn creator_exe_at(data: &[u8]) -> Result<Option<CapturedPath>, DecodeError> {
+    const FIELD: &str = "creator_exe";
+    let value = slice_at(data, 74, PATH_SIZE, FIELD)?;
+    match bytes::<1>(data, 73, "creator_exe_capture")? {
+        [0] if value.iter().all(|byte| *byte == 0) => Ok(None),
+        [kind @ (1 | 2)] if value.first().is_some_and(|byte| *byte != 0) => {
+            let path: CapturedPath = captured_c_string(value, kind == 2, FIELD)?;
+            if value
+                .iter()
+                .skip(path.as_bytes().len())
+                .any(|byte| *byte != 0)
+            {
+                return Err(DecodeError::Field { field: FIELD });
+            }
+            Ok(Some(path))
+        }
+        _ => Err(DecodeError::Field { field: FIELD }),
+    }
+}
+
 /// Decodes one complete private producer record into a semantic event.
 pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
     if data.len() != RECORD_SIZE {
@@ -342,8 +362,15 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
                 .port(u64_at(data, 40, "port")?)
                 .build(),
         ),
-        CREATE_DOMAIN => Event::CreateDomain(
-            CreateDomainEvent::builder()
+        CREATE_DOMAIN => {
+            const PADDING: &str = "create_domain_padding";
+            if slice_at(data, 330, RECORD_SIZE - 330, PADDING)?
+                .iter()
+                .any(|byte| *byte != 0)
+            {
+                return Err(DecodeError::Field { field: PADDING });
+            }
+            let builder = CreateDomainEvent::builder()
                 .timestamp(timestamp)
                 .ruleset_id(id(u64_at(data, 16, "ruleset_id")?, "ruleset_id")?)
                 .ruleset_version(u64_at(data, 24, "ruleset_version")?)
@@ -353,9 +380,24 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
                     u32_at(data, 48, "creator_tgid")?,
                     "creator_tgid",
                 )?)
-                .creator_comm(command_at(data, 52, "creator_comm")?)
-                .build(),
-        ),
+                .creator_comm(command_at(data, 52, "creator_comm")?);
+            let uid = u32_at(data, 68, "creator_uid")?;
+            let builder = match (boolean_at(data, 72, "creator_uid_present")?, uid) {
+                (false, 0) => builder,
+                (false, _) | (true, u32::MAX) => {
+                    return Err(DecodeError::Field {
+                        field: "creator_uid",
+                    });
+                }
+                (true, uid) => builder.creator_uid(uid),
+            };
+            let builder = if let Some(exe) = creator_exe_at(data)? {
+                builder.creator_exe(exe)
+            } else {
+                builder
+            };
+            Event::CreateDomain(builder.build())
+        }
         DENY_ACCESS_FS => Event::DenyAccessFs(
             DenyAccessFsEvent::builder()
                 .timestamp(timestamp)
@@ -626,6 +668,8 @@ mod tests {
                     .parent_id(None)
                     .creator_tgid(pid(0x56000004))
                     .creator_comm(captured(b"15-byte-command", false))
+                    .creator_uid(0x67001234)
+                    .creator_exe(captured(b"/fixture/creator\xff", false))
                     .build(),
             ),
             Event::DenyAccessFs(
@@ -1159,6 +1203,7 @@ mod tests {
             (4, 73, "logged"),
             (1, 44, "pathname_bytes_omitted"),
             (4, 84, "pathname_bytes_omitted"),
+            (3, 72, "creator_uid_present"),
             (11, 28, "complete"),
             (11, 29, "process_wide"),
             (11, 30, "no_new_privs"),
@@ -1205,6 +1250,104 @@ mod tests {
         };
         assert_eq!(event.creator_comm().as_bytes(), b"15-byte-command");
         assert!(!event.creator_comm().bytes_omitted());
+    }
+
+    #[test]
+    fn creator_details_distinguish_absence_uid_zero_and_path_omission() {
+        let mut data = *FIXTURES[3];
+        data[68..330].fill(0);
+        let create = |data: &[u8]| match decode(data).unwrap() {
+            Event::CreateDomain(event) => event,
+            other => panic!("expected a creation event, got {other:?}"),
+        };
+        let absent = create(&data);
+        assert_eq!(absent.creator_uid(), None);
+        assert_eq!(absent.creator_exe(), None);
+
+        data[72] = 1;
+        data[73] = 1;
+        data[74..80].copy_from_slice(b"(null)");
+        let no_file = create(&data);
+        assert_eq!(no_file.creator_uid(), Some(0));
+        assert_eq!(no_file.creator_exe(), None);
+
+        data[74..330].fill(b'x');
+        for (capture, omitted) in [(1, false), (2, true)] {
+            data[73] = capture;
+            let event = create(&data);
+            let path = event.creator_exe().unwrap();
+            assert_eq!(path.as_bytes(), &[b'x'; PATH_SIZE]);
+            assert_eq!(path.bytes_omitted(), omitted);
+        }
+
+        data[72] = 0;
+        let exe_only = create(&data);
+        assert_eq!(exe_only.creator_uid(), None);
+        assert!(exe_only.creator_exe().is_some());
+    }
+
+    #[test]
+    fn rejects_inconsistent_creator_details() {
+        let mut data = *FIXTURES[3];
+        data[72] = 0;
+        assert_eq!(
+            decode(&data),
+            Err(DecodeError::Field {
+                field: "creator_uid"
+            })
+        );
+        let mut invalid = *FIXTURES[3];
+        invalid[68..72].fill(0xff);
+        assert_eq!(
+            decode(&invalid),
+            Err(DecodeError::Field {
+                field: "creator_uid"
+            })
+        );
+        for kind in [0, 3, 255] {
+            data = *FIXTURES[3];
+            data[73] = kind;
+            assert_eq!(
+                decode(&data),
+                Err(DecodeError::Field {
+                    field: "creator_exe"
+                })
+            );
+        }
+        data = *FIXTURES[3];
+        data[329] = b'x';
+        assert_eq!(
+            decode(&data),
+            Err(DecodeError::Field {
+                field: "creator_exe"
+            })
+        );
+        data[74..330].fill(0);
+        assert_eq!(
+            decode(&data),
+            Err(DecodeError::Field {
+                field: "creator_exe"
+            })
+        );
+        for offset in [330, 351] {
+            data = *FIXTURES[3];
+            data[offset] = 1;
+            assert_eq!(
+                decode(&data),
+                Err(DecodeError::Field {
+                    field: "create_domain_padding"
+                })
+            );
+        }
+        data = *FIXTURES[3];
+        data[73] = 2;
+        assert!(matches!(
+            decode(&data),
+            Err(DecodeError::CapturedBytes {
+                field: "creator_exe",
+                ..
+            })
+        ));
     }
 
     #[test]
