@@ -685,8 +685,17 @@ fn target(entry: &AggregatedDenial) -> String {
     target_event(entry.latest_event())
 }
 
-fn detail_lines(app: &App, model: &ObservationModel, width: usize) -> Vec<Line<'static>> {
-    let mut fields = Vec::<(String, String, Style)>::new();
+type DetailField = (String, String, Style);
+
+fn detail_lines(
+    app: &App,
+    model: &ObservationModel,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let mut fields = Vec::<DetailField>::new();
+    let mut creator_domain = None;
+    let mut creator_at = None;
     match app.selected.as_ref() {
         Some(RowKind::Domain(id)) | Some(RowKind::DenialDomain(id)) => {
             if let Some(domain) = model.state.domain(*id) {
@@ -717,6 +726,8 @@ fn detail_lines(app: &App, model: &ObservationModel, width: usize) -> Vec<Line<'
                     format::timestamp(domain.creation_timestamp()),
                     theme::normal(),
                 ));
+                creator_at = Some(fields.len());
+                creator_domain = Some(domain);
                 fields.push((
                     "Observed enforcing TIDs: ".into(),
                     domain.enforcement_event_count().to_string(),
@@ -878,39 +889,227 @@ fn detail_lines(app: &App, model: &ObservationModel, width: usize) -> Vec<Line<'
         ))];
     }
     let mut lines = Vec::new();
-    for (label, value, style) in fields {
-        let indent = label
-            .chars()
-            .count()
-            .saturating_add(4)
-            .min(width.saturating_sub(1));
-        let indent = format::continuation_indent(&value, width, indent);
-        for (index, part) in format::wrap(
-            &value,
-            width.saturating_sub(label.chars().count()),
-            width.saturating_sub(indent),
-        )
-        .into_iter()
+    let mut creator_line = 0;
+    for (index, field) in fields.into_iter().enumerate() {
+        if creator_at == Some(index) {
+            creator_line = lines.len();
+        }
+        append_detail_field(&mut lines, field, width, None);
+    }
+    let creator_budget = height.saturating_sub(lines.len());
+    let Some(domain) = creator_domain.filter(|_| creator_budget > 0) else {
+        return lines;
+    };
+    let creator_fields: [DetailField; 4] = [
+        (
+            "Creator comm: ".into(),
+            domain
+                .creator_comm()
+                .map_or_else(|| "?".into(), format::escape_creator),
+            theme::normal(),
+        ),
+        (
+            "Creator exe: ".into(),
+            domain
+                .creator_exe()
+                .map_or_else(|| "?".into(), format::escape_creator),
+            theme::normal(),
+        ),
+        (
+            "Creator PID: ".into(),
+            domain
+                .creator_tgid()
+                .map_or_else(|| "?".into(), |pid| pid.get().to_string()),
+            theme::normal(),
+        ),
+        (
+            "Creator UID: ".into(),
+            domain
+                .creator_uid()
+                .map_or_else(|| "?".into(), |uid| uid.to_string()),
+            theme::normal(),
+        ),
+    ];
+    let mut creator_lines = Vec::new();
+    let preferred = creator_fields
+        .iter()
         .enumerate()
-        {
-            if index == 0 {
-                lines.push(Line::from(vec![
-                    Span::styled(label.clone(), theme::heading()),
-                    Span::styled(part, style),
-                ]));
+        .map(|(index, (label, value, _))| {
+            let label = compact_creator_label(label, value, width);
+            let (first, continuation, _) = detail_widths(label, width, true);
+            if index < 2 {
+                usize::from(first == 0 && !value.is_empty()).saturating_add(1)
             } else {
-                lines.push(Line::from(Span::styled(
-                    format!("{}{}", " ".repeat(indent), part),
-                    style,
-                )));
+                // PID and UID contain only ASCII digits or the unknown marker.
+                1_usize.saturating_add(
+                    value
+                        .len()
+                        .saturating_sub(first)
+                        .div_ceil(continuation.max(1)),
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut reserved = vec![1; creator_fields.len()];
+    let mut spare = creator_budget.saturating_sub(reserved.len());
+    // Allocate spare rows to the numeric values before long text, without
+    // changing presentation order. Keep one row per label in either case.
+    for (index, preferred) in preferred
+        .iter()
+        .enumerate()
+        .skip(2)
+        .chain(preferred.iter().enumerate().take(2))
+    {
+        let extra = preferred.saturating_sub(1);
+        if let Some(remaining) = spare.checked_sub(extra) {
+            if let Some(rows) = reserved.get_mut(index) {
+                *rows = *preferred;
+                spare = remaining;
             }
         }
+    }
+    for (index, field) in creator_fields.into_iter().enumerate() {
+        let reserves = reserved.iter().skip(index.saturating_add(1)).sum();
+        let limit = creator_budget
+            .saturating_sub(creator_lines.len())
+            .saturating_sub(reserves)
+            .max(1);
+        append_detail_field(&mut creator_lines, field, width, Some(limit));
+    }
+    if creator_lines.len() <= creator_budget {
+        lines.splice(creator_line..creator_line, creator_lines);
+    } else {
+        // Added information must not displace the enforcement warning or the
+        // ruleset shortcut when the pane is too small to display every row.
+        lines.extend(creator_lines);
     }
     lines
 }
 
+fn compact_creator_label<'a>(label: &'a str, value: &str, width: usize) -> &'a str {
+    let label = if label.len() > width {
+        label.strip_prefix("Creator ").unwrap_or(label)
+    } else {
+        label
+    };
+    if label.len() == width && value.len() == 1 {
+        label.strip_suffix(' ').unwrap_or(label)
+    } else {
+        label
+    }
+}
+
+fn detail_widths(label: &str, width: usize, creator: bool) -> (usize, usize, usize) {
+    let label_width = label.chars().count();
+    let aligned = label_width.saturating_add(4).min(width.saturating_sub(1));
+    // Leave room for a full Unicode escape when aligned indentation would
+    // make a narrow creator continuation too short to show one.
+    let indent = if creator && width.saturating_sub(aligned) < "\\u{10ffff}".len() {
+        4.min(width.saturating_sub("\\u{10ffff}".len()))
+    } else {
+        aligned
+    };
+    (
+        width.saturating_sub(label_width),
+        width.saturating_sub(indent),
+        indent,
+    )
+}
+
+fn append_detail_field(
+    lines: &mut Vec<Line<'static>>,
+    field: DetailField,
+    width: usize,
+    creator_line_limit: Option<usize>,
+) {
+    let (mut label, value, style) = field;
+    let creator = creator_line_limit.is_some();
+    if creator {
+        let mut compact = compact_creator_label(&label, &value, width);
+        if creator_line_limit == Some(1) {
+            let short = compact.strip_prefix("Creator ").unwrap_or(compact);
+            let room = width.saturating_sub(compact.len());
+            // With no continuation row, favor the value over the redundant
+            // prefix. Keep the abbreviated label until the full row fits so
+            // widening the pane cannot reveal fewer characters of the value.
+            if format::display_width(&value) > room {
+                compact = short;
+            }
+        }
+        if compact != label {
+            label = compact.to_owned();
+        }
+    }
+    let (first_width, _, indent) = detail_widths(&label, width, creator);
+    let mut indent = format::continuation_indent(&value, width, indent);
+    let continuation_width = width.saturating_sub(indent);
+    let parts = if let Some(limit) = creator_line_limit {
+        // If only the label fits on the final available row, reuse its
+        // trailing space to make the unknown value or omission visible.
+        if first_width == 0 && limit == 1 && label.len() == width && label.ends_with(' ') {
+            label.pop();
+            vec![if value == "?" {
+                "?".into()
+            } else {
+                "…".into()
+            }]
+        } else {
+            let parts = format::wrap_escaped(&value, first_width, continuation_width, limit);
+            let compact_indent = indent.min(4);
+            // Prefer alignment unless it would hide more of the value. In
+            // particular, widening the pane must not cause an omission by
+            // switching from compact to aligned indentation.
+            if limit > 1
+                && compact_indent < indent
+                && !parts.iter().flat_map(|part| part.bytes()).eq(value.bytes())
+            {
+                let compact = format::wrap_escaped(
+                    &value,
+                    first_width,
+                    width.saturating_sub(compact_indent),
+                    limit,
+                );
+                if compact
+                    .iter()
+                    .flat_map(|part| part.bytes())
+                    .eq(value.bytes())
+                    || compact.iter().map(String::len).sum::<usize>()
+                        > parts.iter().map(String::len).sum()
+                {
+                    indent = compact_indent;
+                    compact
+                } else {
+                    parts
+                }
+            } else {
+                parts
+            }
+        }
+    } else {
+        format::wrap(&value, first_width, continuation_width)
+    };
+    for (index, part) in parts.into_iter().enumerate() {
+        if index == 0 {
+            lines.push(Line::from(vec![
+                Span::styled(label.clone(), theme::heading()),
+                Span::styled(part, style),
+            ]));
+        } else {
+            lines.push(Line::from(Span::styled(
+                format!("{}{}", " ".repeat(indent), part),
+                style,
+            )));
+        }
+    }
+}
+
 fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App, model: &ObservationModel) {
-    let lines = detail_lines(app, model, area.width.saturating_sub(2) as usize);
+    let lines = detail_lines(
+        app,
+        model,
+        usize::from(area.width.saturating_sub(2)),
+        usize::from(area.height.saturating_sub(2)),
+    );
     frame.render_widget(
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(" Details ")),
         area,
@@ -1132,7 +1331,7 @@ mod tests {
 
         let mut app = App::new();
         app.selected = Some(RowKind::Domain(domain_id));
-        let details = detail_lines(&app, &model, 120)
+        let details = detail_lines(&app, &model, 120, 30)
             .into_iter()
             .flat_map(|line| line.spans.into_iter())
             .map(|span| span.content.into_owned())
@@ -1201,7 +1400,7 @@ mod tests {
         assert!(status_line(&app, &model)
             .contains("WARNING: missing no_new_privs means privilege gain is possible"));
         app.selected = Some(RowKind::Domain(id));
-        let detail = detail_lines(&app, &model, 120)
+        let detail = detail_lines(&app, &model, 120, 30)
             .iter()
             .flat_map(|line| line.spans.iter())
             .map(|span| span.content.as_ref())
@@ -1219,7 +1418,7 @@ mod tests {
         ));
         assert!(!domain_rows(&model, None)[0].text.contains("WARNING"));
         assert!(!status_line(&app, &model).contains("missing no_new_privs means"));
-        let detail = detail_lines(&app, &model, 120)
+        let detail = detail_lines(&app, &model, 120, 30)
             .iter()
             .flat_map(|line| line.spans.iter())
             .map(|span| span.content.as_ref())
@@ -1258,7 +1457,7 @@ mod tests {
 
             let mut app = App::new();
             app.selected = Some(denial.kind.clone());
-            let details = detail_lines(&app, &model, 120)
+            let details = detail_lines(&app, &model, 120, 30)
                 .into_iter()
                 .flat_map(|line| line.spans.into_iter())
                 .map(|span| span.content.into_owned())
@@ -1304,6 +1503,363 @@ mod tests {
                 .filter(|c| *c != ' ')
                 .collect::<String>();
             assert!(text.contains("[10]denials=1allocated"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn creator_fields_keep_order_escaping_and_unknowns_for_both_domain_rows() {
+        let mut model = ObservationModel::new();
+        let domain = (MIN_LANDLOCK_ID + 7, MIN_LANDLOCK_ID + 8);
+        let create = |domain| {
+            CreateDomainEvent::builder()
+                .timestamp(KernelTimestamp::from_nanoseconds(9))
+                .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 9).unwrap())
+                .ruleset_version(0)
+                .domain_id(DomainId::new(domain).unwrap())
+                .parent_id(None)
+                .creator_tgid(pid(42))
+                .creator_comm(CapturedCommand::new(b"worker\x1b".to_vec(), false).unwrap())
+        };
+        let mut exe = b"/fixture/\xff".to_vec();
+        exe.resize(256, 0xff);
+        model.observe(&Event::CreateDomain(
+            create(domain.0)
+                .creator_uid(0)
+                .creator_exe(CapturedPath::new(exe, true).unwrap())
+                .build(),
+        ));
+        model.observe(&Event::CreateDomain(create(domain.1).build()));
+        let known_id = DomainId::new(domain.0).unwrap();
+        model.observe(&Event::EnforceDomain(
+            EnforceDomainEvent::builder()
+                .timestamp(KernelTimestamp::from_nanoseconds(10))
+                .domain_id(known_id)
+                .enforcing_tid(tid(43))
+                .complete(true)
+                .process_wide(false)
+                .no_new_privs(false)
+                .build(),
+        ));
+
+        model.observe(&denial(7, 1, 11, 1));
+        for (tab, selected) in [
+            (Tab::Domains, RowKind::Domain(known_id)),
+            (Tab::Denials, RowKind::DenialDomain(known_id)),
+        ] {
+            let mut app = App::new();
+            app.set_tab(tab);
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut app, &model))
+                .unwrap();
+            app.move_selection(1);
+            assert_eq!(app.selected, Some(selected));
+            assert!(app.detail);
+            let lines = detail_lines(&app, &model, 80, 24);
+            let creators = lines
+                .iter()
+                .map(ToString::to_string)
+                .filter(|line| line.starts_with("Creator "))
+                .collect::<Vec<_>>();
+            assert_eq!(creators[0], "Creator comm: worker\\u{1b}");
+            assert!(creators[1].starts_with("Creator exe: /fixture/\\xff"));
+            assert_eq!(&creators[2..], ["Creator PID: 42", "Creator UID: 0"]);
+            assert!(lines.iter().any(|line| line.to_string().contains("\\xff")));
+            assert!(lines.iter().any(|line| line.to_string().ends_with('…')));
+            assert!(lines.iter().all(|line| !line.to_string().contains('\x1b')));
+
+            let compact = detail_lines(&app, &model, 60, 10)
+                .iter()
+                .take(10)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            assert!(compact.iter().any(|line| line.contains("WARNING")));
+            assert!(compact
+                .iter()
+                .any(|line| line.contains("[Enter] View ruleset")));
+
+            terminal
+                .draw(|frame| draw(frame, &mut app, &model))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rendered = (4..22)
+                .map(|y| {
+                    (33..79)
+                        .filter_map(|x| buffer.cell((x, y)))
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            let line = |content: &str| {
+                rendered
+                    .iter()
+                    .position(|row| row.contains(content))
+                    .unwrap()
+            };
+            assert_eq!(line("Created:") + 1, line("Creator comm: worker\\u{1b}"));
+            assert!(line("Creator comm:") < line("Creator exe:"));
+            assert!(line("Creator exe:") < line("…"));
+            assert!(line("…") < line("Creator PID: 42"));
+            assert!(rendered[line("…")].trim_end().ends_with("\\xff…"));
+            assert!(line("Creator PID: 42") < line("Creator UID: 0"));
+            assert!(line("Creator UID: 0") < line("WARNING"));
+            assert!(line("WARNING") < line("[Enter] View ruleset"));
+        }
+
+        let mut app = App::new();
+        app.selected = Some(RowKind::Domain(DomainId::new(domain.1).unwrap()));
+        let missing = detail_lines(&app, &model, 80, 24)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(missing.iter().any(|line| line == "Creator exe: ?"));
+        assert!(missing.iter().any(|line| line == "Creator UID: ?"));
+        assert!(missing.iter().any(|line| line == "Creator PID: 42"));
+    }
+
+    #[test]
+    fn widening_a_two_row_creator_path_does_not_hide_value_cells() {
+        let path = "/abcdefghijklmnopqrstuvwxyz123";
+        let label = "Creator exe: ";
+        for width in [26_usize, 27] {
+            let mut lines = Vec::new();
+            append_detail_field(
+                &mut lines,
+                (label.into(), path.into(), theme::normal()),
+                width,
+                Some(2),
+            );
+            let mut terminal =
+                Terminal::new(TestBackend::new(width.try_into().unwrap(), 2)).unwrap();
+            terminal
+                .draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row = |y| {
+                (0..width as u16)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            };
+            assert_eq!(
+                format!(
+                    "{}{}",
+                    row(0).strip_prefix(label).unwrap().trim_end(),
+                    row(1).trim()
+                ),
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn creator_values_survive_exact_label_width_in_rendered_cells() {
+        let mut lines = Vec::new();
+        for (label, value) in [
+            ("Creator comm: ", "\\u{301}"),
+            ("Creator UID: ", "0"),
+            ("Creator UID: ", "?"),
+        ] {
+            let width = label.len();
+            lines.clear();
+            append_detail_field(
+                &mut lines,
+                (label.to_owned(), value.to_owned(), theme::normal()),
+                width,
+                Some(2),
+            );
+            let mut terminal =
+                Terminal::new(TestBackend::new(width.try_into().unwrap(), 2)).unwrap();
+            terminal
+                .draw(|frame| frame.render_widget(Paragraph::new(lines.clone()), frame.area()))
+                .unwrap();
+            let row = |y| {
+                (0..width.try_into().unwrap())
+                    .map(|x| terminal.backend().buffer().cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+            };
+            if value.len() == 1 {
+                assert_eq!(row(0), format!("{}{value}", label.trim_end()));
+            } else {
+                assert_eq!(row(1).trim(), value);
+            }
+        }
+    }
+
+    #[test]
+    fn creator_values_are_not_hidden_behind_their_labels() {
+        let mut model = ObservationModel::new();
+        let id = DomainId::new(MIN_LANDLOCK_ID + 7).unwrap();
+        model.observe(&Event::CreateDomain(
+            CreateDomainEvent::builder()
+                .timestamp(KernelTimestamp::from_nanoseconds(9))
+                .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 9).unwrap())
+                .ruleset_version(0)
+                .domain_id(id)
+                .parent_id(None)
+                .creator_tgid(pid(42))
+                .creator_comm(CapturedCommand::new(b"xx".to_vec(), false).unwrap())
+                .creator_exe(CapturedPath::new(b"/x".to_vec(), false).unwrap())
+                .build(),
+        ));
+        model.observe(&denial(7, 1, 10, 1));
+        let mut app = App::new();
+        for (tab, kind) in [
+            (Tab::Domains, RowKind::Domain(id)),
+            (Tab::Denials, RowKind::DenialDomain(id)),
+        ] {
+            app.set_tab(tab);
+            app.selected = Some(kind);
+            for width in 13..=16 {
+                // Four rows for creator fields, in addition to the base pane.
+                let height = detail_lines(&app, &model, usize::from(width), 0).len() + 6;
+                let mut terminal =
+                    Terminal::new(TestBackend::new(width + 2, height.try_into().unwrap())).unwrap();
+                terminal
+                    .draw(|frame| draw_detail(frame, frame.area(), &app, &model))
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                let rows = (1..height.saturating_sub(1).try_into().unwrap())
+                    .map(|y| {
+                        (1..=width)
+                            .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>();
+                for field in ["comm: xx", "exe: /x", "PID: 42"] {
+                    assert!(
+                        rows.iter().any(|row| row.trim_end().ends_with(field)),
+                        "missing {field} at {width}: {rows:?}"
+                    );
+                }
+                assert!(rows
+                    .iter()
+                    .any(|row| matches!(row.trim_end(), "Creator UID:?" | "Creator UID: ?")));
+            }
+        }
+    }
+
+    #[test]
+    fn widening_a_one_row_creator_field_does_not_hide_value_cells() {
+        let value = "abcdefghijkl";
+        let mut previous = 0;
+        for width in 13..=27 {
+            let mut lines = Vec::new();
+            append_detail_field(
+                &mut lines,
+                (
+                    "Creator comm: ".to_owned(),
+                    value.to_owned(),
+                    theme::normal(),
+                ),
+                usize::from(width),
+                Some(1),
+            );
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            terminal
+                .draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+                .unwrap();
+            let row = (0..width)
+                .map(|x| terminal.backend().buffer().cell((x, 0)).unwrap().symbol())
+                .collect::<String>();
+            let current = row
+                .split_once(": ")
+                .unwrap()
+                .1
+                .trim_end()
+                .trim_end_matches('…');
+            assert!(value.starts_with(current));
+            assert!(
+                current.len() >= previous,
+                "less visible at width {width}: {row}"
+            );
+            previous = current.len();
+        }
+        assert_eq!(previous, value.len());
+    }
+
+    #[test]
+    fn compact_creator_path_does_not_consume_rows_needed_by_uid() {
+        let mut model = ObservationModel::new();
+        let id = DomainId::new(MIN_LANDLOCK_ID + 7).unwrap();
+        let create = |domain| {
+            CreateDomainEvent::builder()
+                .timestamp(KernelTimestamp::from_nanoseconds(9))
+                .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 9).unwrap())
+                .ruleset_version(0)
+                .domain_id(domain)
+                .parent_id(None)
+                .creator_tgid(pid(42))
+                .creator_comm(CapturedCommand::new(b"worker".to_vec(), false).unwrap())
+                .creator_exe(
+                    CapturedPath::new(format!("/{}", "a".repeat(100)).into_bytes(), false).unwrap(),
+                )
+        };
+        let root_id = DomainId::new(MIN_LANDLOCK_ID + 8).unwrap();
+        model.observe(&Event::CreateDomain(
+            create(id).creator_uid(1_234_567_890).build(),
+        ));
+        model.observe(&Event::CreateDomain(create(root_id).creator_uid(0).build()));
+        let mut app = App::new();
+        app.selected = Some(RowKind::Domain(id));
+        let width = 22;
+        let base = detail_lines(&app, &model, width, 0);
+        assert!(base
+            .iter()
+            .all(|line| !line.to_string().starts_with("Creator ")));
+        let base_rows = base.len();
+        let lines = detail_lines(&app, &model, width, base_rows + 5)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with("exe:")).count(),
+            1
+        );
+        let exe = lines
+            .iter()
+            .position(|line| line.starts_with("exe:"))
+            .unwrap();
+        assert!(lines[exe].starts_with("exe: /aaaa"));
+        assert!(lines[exe].ends_with('…'));
+        assert!(lines[exe + 1].starts_with("Creator PID: 42"));
+        let uid = lines
+            .iter()
+            .position(|line| line.starts_with("Creator UID:"))
+            .unwrap();
+        assert_eq!(
+            format!(
+                "{}{}",
+                lines[uid].strip_prefix("Creator UID: ").unwrap(),
+                lines[uid + 1].trim()
+            ),
+            "1234567890"
+        );
+
+        for (domain, budget, expected) in [(id, 6, "1234567890"), (root_id, 5, "Creator UID:0")] {
+            app.selected = Some(RowKind::Domain(domain));
+            let width = 13;
+            let base_rows = detail_lines(&app, &model, width, 0).len();
+            let height = base_rows + budget;
+            let mut terminal = Terminal::new(TestBackend::new(
+                width.try_into().unwrap(),
+                height.try_into().unwrap(),
+            ))
+            .unwrap();
+            terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new(detail_lines(&app, &model, width, height)),
+                        frame.area(),
+                    )
+                })
+                .unwrap();
+            assert!((0..height.try_into().unwrap()).any(|y| {
+                (0..width.try_into().unwrap())
+                    .map(|x| terminal.backend().buffer().cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+                    .trim()
+                    == expected
+            }));
         }
     }
 
@@ -1397,7 +1953,7 @@ mod tests {
                     _ => None,
                 });
 
-            let blocked = detail_lines(&app, &model, 80)
+            let blocked = detail_lines(&app, &model, 80, 30)
                 .into_iter()
                 .map(|line| {
                     line.spans
@@ -1455,7 +2011,7 @@ mod tests {
         let mut app = App::new();
         app.selected = Some(RowKind::Ruleset(id));
 
-        let lines = detail_lines(&app, &model, 80)
+        let lines = detail_lines(&app, &model, 80, 30)
             .into_iter()
             .map(|line| {
                 line.spans
@@ -1527,7 +2083,7 @@ mod tests {
 
         let mut app = App::new();
         app.selected = Some(trace.kind.clone());
-        let detail = detail_lines(&app, &model, 80)
+        let detail = detail_lines(&app, &model, 80, 30)
             .into_iter()
             .map(|line| {
                 line.spans

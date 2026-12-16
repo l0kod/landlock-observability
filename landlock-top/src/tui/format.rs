@@ -4,12 +4,57 @@ use landlock_observability::event::{
     BlockerType, CapturedBytes, CapturedBytesOrigin, FilesystemAccess, FilesystemBlockers,
     KernelTimestamp, NetworkAccess, ScopeAccess,
 };
+use ratatui::style::Style;
 use ratatui::text::Span;
 
 mod escaped;
 
+pub(super) use escaped::wrap as wrap_escaped;
+
 pub(super) fn escape<K: CapturedBytesOrigin>(value: &CapturedBytes<K>) -> String {
     value.to_string()
+}
+
+pub(super) fn escape_creator<K: CapturedBytesOrigin>(value: &CapturedBytes<K>) -> String {
+    use std::fmt::Write as _;
+
+    let escaped = escape(value);
+    let body = if value.bytes_omitted() {
+        escaped.strip_suffix('…').unwrap_or(&escaped)
+    } else {
+        &escaped
+    };
+    const EMPTY: &str = "(empty)";
+    if body.is_empty() && !value.bytes_omitted() {
+        return EMPTY.to_owned();
+    }
+    // A terminal pads rows with spaces, so trailing whitespace would be
+    // indistinguishable from padding (including an entirely blank value).
+    // Escape a leading '(' to reserve the empty marker even when a value
+    // adds a zero-width code point to one of the marker's graphemes.
+    let trailing_start = body.trim_end().len();
+    let mut offset = 0_usize;
+    let mut visible = String::new();
+    for grapheme in Span::raw(body).styled_graphemes(Style::default()) {
+        let symbol = grapheme.symbol;
+        let invisible = display_width(symbol) == 0;
+        for character in symbol.chars() {
+            if invisible
+                || offset >= trailing_start
+                || character == '?'
+                || (offset == 0 && character == '(')
+            {
+                let _ = write!(visible, "\\u{{{:x}}}", u32::from(character));
+            } else {
+                visible.push(character);
+            }
+            offset = offset.saturating_add(character.len_utf8());
+        }
+    }
+    if value.bytes_omitted() {
+        visible.push('…');
+    }
+    visible
 }
 
 fn access<'a>(names: impl Iterator<Item = &'a str>, unknown: u64) -> String {
@@ -171,8 +216,103 @@ pub(super) fn wrap(text: &str, first_width: usize, continuation_width: usize) ->
 
 #[cfg(test)]
 mod tests {
+    use super::escaped::shorten as shorten_escaped;
     use super::*;
     use landlock_observability::event::CapturedPath;
+
+    #[test]
+    fn creator_escaping_stays_intact_across_wraps_and_display_omission() {
+        assert_eq!(wrap_escaped(r"/\xff\xff", 4, 5, 3), ["/", r"\xff", r"\xff"]);
+        assert_eq!(wrap_escaped(r"/a/\xffbc", 7, 3, 2), [r"/a/\xff", "bc"]);
+        assert_eq!(wrap_escaped("/abcdefghijklmn", 8, 8, 1), ["/abcdef…"]);
+        assert_eq!(wrap_escaped(r"\u{1b}a", 5, 6, 2), ["", "…"]);
+        assert_eq!(wrap_escaped("?", 0, 10, 2), ["", "?"]);
+        assert_eq!(shorten_escaped(r"\xff\xff", 8), r"\xff…");
+        assert_eq!(shorten_escaped(r"\\x", 2), "…");
+    }
+
+    #[test]
+    fn variation_selector_cannot_partially_clip_an_escape_or_ellipsis() {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+        use ratatui::Terminal;
+
+        let path =
+            landlock_observability::event::CapturedPath::new(b"\x81\xef\xb8\x8fa".to_vec(), false)
+                .unwrap();
+        let escaped = escape(&path);
+        assert_eq!(wrap_escaped(&escaped, 4, 4, 2), ["…"]);
+        let shortened = shorten_escaped(&escaped, 5);
+        let mut terminal = Terminal::new(TestBackend::new(5, 1)).unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(shortened), frame.area()))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().buffer().cell((0, 0)).unwrap().symbol(),
+            "…"
+        );
+    }
+
+    #[test]
+    fn creator_escaping_reserves_markers_and_displays_invisible_bytes() {
+        use landlock_observability::event::{CapturedCommand, CapturedPath};
+
+        let command = CapturedCommand::new("\u{301}?".as_bytes().to_vec(), false).unwrap();
+        assert_eq!(escape_creator(&command), r"\u{301}\u{3f}");
+        for (bytes, expected) in [
+            (b"".as_slice(), "(empty)"),
+            (b"(empty)", r"\u{28}empty)"),
+            (b"(empty) ", r"\u{28}empty)\u{20}"),
+            ("(empty)\u{34f}".as_bytes(), "\\u{28}empty)\u{34f}"),
+            ("(em\u{34f}pty)".as_bytes(), "\\u{28}em\u{34f}pty)"),
+            (b"  ", r"\u{20}\u{20}"),
+        ] {
+            let command = CapturedCommand::new(bytes.to_vec(), false).unwrap();
+            assert_eq!(escape_creator(&command), expected);
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 3)).unwrap();
+        let empty = escape_creator(&CapturedCommand::new(Vec::new(), false).unwrap());
+        let padded = escape_creator(&CapturedCommand::new(b"(empty) ".to_vec(), false).unwrap());
+        let lookalike = escape_creator(
+            &CapturedCommand::new("(empty)\u{34f}".as_bytes().to_vec(), false).unwrap(),
+        );
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ratatui::widgets::Paragraph::new(vec![
+                        empty.into(),
+                        padded.into(),
+                        lookalike.into(),
+                    ]),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        let row = |y| {
+            (0..24)
+                .map(|x| terminal.backend().buffer().cell((x, y)).unwrap().symbol())
+                .collect::<String>()
+        };
+        assert_eq!(row(0).trim_end(), "(empty)");
+        assert_eq!(row(1).trim_end(), r"\u{28}empty)\u{20}");
+        assert_eq!(row(2).trim_end(), "\\u{28}empty)\u{34f}");
+        let literal = CapturedPath::new("/…".as_bytes().to_vec(), false).unwrap();
+        assert_eq!(escape_creator(&literal), r"/\u{2026}");
+        let omitted = CapturedPath::new(vec![b'x'; 256], true).unwrap();
+        assert!(escape_creator(&omitted).ends_with('…'));
+    }
+
+    #[test]
+    fn prepend_character_cannot_split_a_following_escape() {
+        let path =
+            landlock_observability::event::CapturedPath::new(b"\xe0\xb5\x8e\xff".to_vec(), false)
+                .unwrap();
+        let escaped = escape(&path);
+        assert_eq!(escaped, "\u{0d4e}\\xff");
+        assert_eq!(wrap_escaped(&escaped, 3, 4, 1), ["…"]);
+        assert_eq!(shorten_escaped(&escaped, 3), "…");
+    }
 
     #[test]
     fn access_rights_support_prefixed_denials_and_unprefixed_fields() {

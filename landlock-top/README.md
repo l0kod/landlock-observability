@@ -73,8 +73,16 @@ prefix width when the detail pane narrows the list.
 Recency styling is based on the newest kernel timestamp seen, with bands below
 1, 5, and 30 seconds. All captured strings are escaped before display, and long
 values wrap at comma-space, slash, or space boundaries with indented
-continuations. Values containing an escaped literal ellipsis instead fill
-available columns without splitting escapes or graphemes.
+continuations. Creator values and values containing an escaped literal
+ellipsis instead fill available columns without splitting escapes or graphemes.
+
+Domain details show the historical creator command, executable, PID, and UID
+in both Domains and Denials. The PID is the recorded TGID, not a link to a
+live process. The executable is the saved pathname in the creator's
+filesystem context, and the UID is the creator's real UID in the initial
+user namespace. `?` means unknown. `…` means some bytes were omitted during
+capture or shortened for display. In a compact pane, the enforcement warning
+and ruleset shortcut take priority over creator details.
 
 Raw mode, alternate-screen state, and attempted mouse reporting are owned by an
 unwind-safe guard and restored on normal exit, errors, and panic. Mouse rollback
