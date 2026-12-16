@@ -58,7 +58,7 @@ distinct:
 | Domain and blocked-access rows | Structure | Group headings; they do not carry occurrence counts. |
 | Count | Aggregate | The saturating local count for this semantic denial target. |
 | `🔔` / `🔕` | Audit visibility | `🔔` is audit-visible (`logged=1`); `🔕` is trace-only (`logged=0`). The marker reflects the latest matching denial. |
-| Target | Identity | The escaped path, port, process, or peer represented by the row. Wrapped continuations remain aligned with this field. |
+| Target | Identity | The escaped path, port, process, or peer represented by the row. Wrapped continuations align with this field, with less indent if needed to leave room for the widest escape in the row. |
 | Row color and emphasis | Recency | Age of the latest observation, independently of audit visibility. |
 | Allocated and deallocated styles | Lifecycle knowledge | The strongest retained allocation or deallocation fact. |
 
@@ -73,7 +73,8 @@ prefix width when the detail pane narrows the list.
 Recency styling is based on the newest kernel timestamp seen, with bands below
 1, 5, and 30 seconds. All captured strings are escaped before display, and long
 values wrap at comma-space, slash, or space boundaries with indented
-continuations.
+continuations. Values containing an escaped literal ellipsis instead fill
+available columns without splitting escapes or graphemes.
 
 Raw mode, alternate-screen state, and attempted mouse reporting are owned by an
 unwind-safe guard and restored on normal exit, errors, and panic. Mouse rollback

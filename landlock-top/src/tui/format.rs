@@ -6,6 +6,8 @@ use landlock_observability::event::{
 };
 use ratatui::text::Span;
 
+mod escaped;
+
 pub(super) fn escape<K: CapturedBytesOrigin>(value: &CapturedBytes<K>) -> String {
     value.to_string()
 }
@@ -99,7 +101,31 @@ pub(super) fn display_width(text: &str) -> usize {
     Span::raw(text).width()
 }
 
+fn contains_escaped_ellipsis(text: &str) -> bool {
+    const ELLIPSIS_ESCAPE: &str = r"\u{2026}";
+    text.contains(ELLIPSIS_ESCAPE) && escaped::contains_escape(text, ELLIPSIS_ESCAPE)
+}
+
+pub(super) fn continuation_indent(text: &str, width: usize, indent: usize) -> usize {
+    if contains_escaped_ellipsis(text) {
+        // Indentation must not crowd out an escape that fits in the pane.
+        indent.min(width.saturating_sub(escaped::widest_unit(text)))
+    } else {
+        indent
+    }
+}
+
+pub(super) fn wrap_list(text: &str, width: usize, continuation_width: usize) -> Vec<String> {
+    if contains_escaped_ellipsis(text) {
+        return escaped::wrap_list(text, width, continuation_width);
+    }
+    wrap(text, width, continuation_width)
+}
+
 pub(super) fn wrap(text: &str, first_width: usize, continuation_width: usize) -> Vec<String> {
+    if contains_escaped_ellipsis(text) {
+        return escaped::wrap(text, first_width, continuation_width, usize::MAX);
+    }
     if text.is_empty() {
         return vec![String::new()];
     }
@@ -146,6 +172,7 @@ pub(super) fn wrap(text: &str, first_width: usize, continuation_width: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use landlock_observability::event::CapturedPath;
 
     #[test]
     fn access_rights_support_prefixed_denials_and_unprefixed_fields() {
@@ -204,6 +231,95 @@ mod tests {
         let omitted =
             landlock_observability::event::CapturedPath::new(vec![b'p'; 256], true).unwrap();
         assert!(escape(&omitted).ends_with('…'));
+    }
+
+    #[test]
+    fn captured_ellipsis_escape_stays_whole_in_narrow_rendered_rows() {
+        use landlock_observability::event::{CapturedAbstractUnixSocketName, CapturedPath};
+        use ratatui::{backend::TestBackend, widgets::Paragraph, Terminal};
+
+        let path = CapturedPath::new(b"prefix/\xe2\x80\xa6".to_vec(), false).unwrap();
+        let path = escape(&path);
+        assert_eq!(wrap(&path, 7, 7), ["prefix/", "…"]);
+        let name = CapturedAbstractUnixSocketName::new("…".as_bytes().to_vec(), false).unwrap();
+        assert_eq!(wrap(&escape(&name), 8, 8), ["@", r"\u{2026}"]);
+        assert!(!escaped::contains_escape(r"\\u{2026}", r"\u{2026}"));
+        for (columns, expected) in [(0, ""), (7, "…"), (8, r"\u{2026}"), (9, r"\u{2026}")] {
+            assert_eq!(wrap(r"\u{2026}", columns, columns), [expected]);
+        }
+        // Prepend can join the backslash in the next escape into a grapheme.
+        assert_eq!(wrap("\u{0d4e}\\u{2026}", 7, 7), ["…"]);
+        assert_eq!(wrap("\u{0d4e}\\u{2026}", 8, 8), ["\u{0d4e}\\u{2026}"]);
+
+        let detail =
+            escape(&CapturedPath::new("/abcdefghij…/café".as_bytes().to_vec(), false).unwrap());
+        let indent = continuation_indent(&detail, 19, 12);
+        assert_eq!(indent, 11);
+        assert_eq!(
+            wrap(&detail, 11, 19 - indent),
+            ["/abcdefghij", r"\u{2026}", "/café"]
+        );
+        assert_eq!(continuation_indent("ordinary Unicode: café", 19, 12), 12);
+
+        let rows = wrap(&path, 8, 8);
+        let mut terminal = Terminal::new(TestBackend::new(8, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(
+                        rows.into_iter()
+                            .map(ratatui::text::Line::from)
+                            .collect::<Vec<_>>(),
+                    ),
+                    frame.area(),
+                )
+            })
+            .unwrap();
+        let row = |y| {
+            (0..8)
+                .map(|x| terminal.backend().buffer().cell((x, y)).unwrap().symbol())
+                .collect::<String>()
+        };
+        assert_eq!(row(0).trim_end(), "prefix/");
+        assert_eq!(row(1), r"\u{2026}");
+    }
+
+    fn render_rows(width: u16, rows: Vec<String>) -> Vec<Vec<String>> {
+        use ratatui::backend::TestBackend;
+        use ratatui::text::Line;
+        use ratatui::widgets::Paragraph;
+        use ratatui::Terminal;
+
+        let height = u16::try_from(rows.len()).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let lines = rows.into_iter().map(Line::from).collect::<Vec<_>>();
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(lines), frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol().to_owned())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn last_escaped_row_uses_the_rendered_width() {
+        use super::escaped::wrap as wrap_escaped;
+
+        let captured = CapturedPath::new("لا…".as_bytes().to_vec(), false).unwrap();
+        let escaped = escape(&captured);
+        assert_eq!(
+            render_rows(9, wrap_escaped(&escaped, 9, 9, 1)),
+            [["ل", "ا", "…", " ", " ", " ", " ", " ", " "],]
+        );
+        assert_eq!(
+            render_rows(10, wrap_escaped(&escaped, 10, 10, 1)),
+            [["ل", "ا", "\\", "u", "{", "2", "0", "2", "6", "}"],]
+        );
     }
 
     #[test]

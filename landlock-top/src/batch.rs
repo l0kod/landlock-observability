@@ -836,8 +836,13 @@ mod tests {
             escape(&CapturedPath::new(b"safe/path A=%,\\\n\x1b\xff".to_vec(), false).unwrap()),
             "safe/path\\x20A\\x3d\\x25\\x2c\\x5c\\x0a\\x1b\\xff"
         );
-        let omitted = CapturedPath::new(vec![b'p'; 256], true).unwrap();
-        assert_eq!(escape(&omitted), format!("{}…", "p".repeat(256)));
+        let mut path = "…".as_bytes().to_vec();
+        path.resize(256, b'p');
+        let omitted = CapturedPath::new(path, true).unwrap();
+        assert_eq!(
+            escape(&omitted),
+            format!("{}{}…", r"\xe2\x80\xa6", "p".repeat(253))
+        );
         let create = Event::CreateDomain(
             CreateDomainEvent::builder()
                 .timestamp(timestamp(1))

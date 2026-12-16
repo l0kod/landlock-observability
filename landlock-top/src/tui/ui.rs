@@ -351,7 +351,8 @@ fn draw_list(frame: &mut Frame<'_>, area: Rect, app: &mut App, rows: Vec<Display
                 .continuation_indent
                 .unwrap_or_else(|| content_start.saturating_add(4))
                 .min(content_width.saturating_sub(1));
-            format::wrap(
+            let continuation = format::continuation_indent(&row.text, content_width, continuation);
+            format::wrap_list(
                 &row.text,
                 content_width,
                 content_width.saturating_sub(continuation),
@@ -883,6 +884,7 @@ fn detail_lines(app: &App, model: &ObservationModel, width: usize) -> Vec<Line<'
             .count()
             .saturating_add(4)
             .min(width.saturating_sub(1));
+        let indent = format::continuation_indent(&value, width, indent);
         for (index, part) in format::wrap(
             &value,
             width.saturating_sub(label.chars().count()),
@@ -983,6 +985,16 @@ mod tests {
     }
 
     fn denial(domain_offset: u64, count: u64, timestamp: u64, inode: u64) -> Event {
+        denial_at(
+            domain_offset,
+            count,
+            timestamp,
+            inode,
+            format!("/p/{inode}").as_bytes(),
+        )
+    }
+
+    fn denial_at(domain_offset: u64, count: u64, timestamp: u64, inode: u64, path: &[u8]) -> Event {
         Event::DenyAccessFs(
             DenyAccessFsEvent::builder()
                 .timestamp(KernelTimestamp::from_nanoseconds(timestamp))
@@ -1005,7 +1017,7 @@ mod tests {
                 .blockers_access(FilesystemAccess::from_bits(4))
                 .device(1)
                 .inode(inode)
-                .pathname(CapturedPath::new(format!("/p/{inode}").into_bytes(), false).unwrap())
+                .pathname(CapturedPath::new(path.to_vec(), false).unwrap())
                 .build(),
         )
     }
@@ -1257,6 +1269,45 @@ mod tests {
     }
 
     #[test]
+    fn narrow_domain_list_keeps_fields_after_an_unfit_creator_escape() {
+        for (width, expected) in [(7, "…"), (8, "\\u{2026}")] {
+            let mut app = App::new();
+            app.set_tab(Tab::Domains);
+            let mut terminal = Terminal::new(TestBackend::new(width + 2, 14)).unwrap();
+            terminal
+                .draw(|frame| {
+                    draw_list(
+                        frame,
+                        frame.area(),
+                        &mut app,
+                        vec![DisplayRow {
+                            kind: RowKind::Domain(DomainId::new(MIN_LANDLOCK_ID + 1).unwrap()),
+                            text: "100000001  \\u{2026}[10]  denials=1  allocated".into(),
+                            style: theme::normal(),
+                            continuation_indent: None,
+                        }],
+                    );
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (1..13)
+                .map(|y| {
+                    (1..=width)
+                        .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(rows.iter().any(|row| row.trim() == expected), "{rows:?}");
+            let text = rows
+                .iter()
+                .flat_map(|row| row.chars())
+                .filter(|c| *c != ' ')
+                .collect::<String>();
+            assert!(text.contains("[10]denials=1allocated"), "{rows:?}");
+        }
+    }
+
+    #[test]
     fn closing_detail_retains_semantic_selection() {
         let mut app = App::new();
         app.selected = Some(RowKind::Domain(DomainId::new(MIN_LANDLOCK_ID + 7).unwrap()));
@@ -1269,6 +1320,35 @@ mod tests {
             app.selected,
             Some(RowKind::Domain(DomainId::new(MIN_LANDLOCK_ID + 7).unwrap()))
         );
+    }
+
+    #[test]
+    fn narrow_denial_target_reclaims_indent_for_escaped_ellipsis() {
+        let mut model = ObservationModel::new();
+        model.observe(&denial_at(1, 1, 1, 1, "/abcdefghij…/café".as_bytes()));
+        let mut app = App::new();
+        app.set_tab(Tab::Denials);
+        app.selected = denial_rows(&model, None)
+            .into_iter()
+            .find_map(|row| matches!(row.kind, RowKind::Denial(_)).then_some(row.kind));
+        assert!(app.selected.is_some());
+        let mut terminal = Terminal::new(TestBackend::new(21, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_detail(frame, frame.area(), &app, &model))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (1..19)
+            .map(|y| {
+                (1..20)
+                    .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert!(rows
+            .windows(3)
+            .any(|lines| lines == ["Target: /abcdefghij", r"\u{2026}", "/café"]));
     }
 
     #[test]
