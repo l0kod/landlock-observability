@@ -178,6 +178,7 @@ struct landlock_observability_event {
 			__u64 ruleset_version;
 		} free_ruleset;
 	};
+	__u64 tai_ns;
 };
 
 #define ASSERT_FIELD(member, expected_offset, expected_size)                   \
@@ -219,7 +220,7 @@ _Static_assert(sizeof(char) == 1, "unexpected char width");
 _Static_assert(ABSTRACT_UNIX_SOCKET_NAME_MAX_LEN ==
 		       sizeof(((struct sockaddr_un *)0)->sun_path) - 1,
 	       "unexpected abstract UNIX socket name capacity");
-_Static_assert(sizeof(struct landlock_observability_event) == 352,
+_Static_assert(sizeof(struct landlock_observability_event) == 360,
 	       "unexpected event size");
 _Static_assert(__alignof__(struct landlock_observability_event) == 8,
 	       "unexpected event alignment");
@@ -227,6 +228,7 @@ _Static_assert(__builtin_offsetof(struct landlock_observability_event,
 				  create_ruleset) == 16,
 	       "unexpected event union base");
 ASSERT_FIELD(timestamp_ns, 0, 8);
+ASSERT_FIELD(tai_ns, 352, 8);
 ASSERT_FIELD(type, 8, 1);
 ASSERT_FIELD(_pad, 9, 3);
 ASSERT_FIELD(_union_pad, 12, 4);

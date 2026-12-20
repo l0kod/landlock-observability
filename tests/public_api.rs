@@ -128,6 +128,19 @@ fn domain_creation_builder_keeps_creator_metadata_optional() {
 }
 
 #[test]
+fn kernel_timestamps_can_retain_both_clocks() {
+    let monotonic_only = KernelTimestamp::from_nanoseconds(9);
+    assert_eq!(monotonic_only.as_nanoseconds(), 9);
+    assert_eq!(monotonic_only.tai_nanoseconds(), None);
+
+    let both = monotonic_only.with_tai_nanoseconds(1_800_000_037_000_000_000);
+    assert_eq!(both.as_nanoseconds(), 9);
+    assert_eq!(both.tai_nanoseconds(), Some(1_800_000_037_000_000_000));
+    assert_ne!(both, monotonic_only);
+    assert_ne!(both, monotonic_only.with_tai_nanoseconds(0));
+}
+
+#[test]
 fn canonical_identifiers_have_public_display_contracts() {
     let domain = DomainId::new(MIN_LANDLOCK_ID).unwrap();
     assert_eq!(domain.to_string(), "100000000");

@@ -286,23 +286,59 @@ macro_rules! task_id_type {
 task_id_type!(ProcessId, "A Linux process (thread-group) identity.");
 task_id_type!(ThreadId, "A Linux thread identity.");
 
-/// A monotonic timestamp captured by the kernel, in nanoseconds.
+/// Kernel clock readings in nanoseconds.
 ///
-/// This is a boot-relative clock reading, not wall-clock or UNIX time. Compare
-/// it only with other observations from the same boot.
+/// Use monotonic time to compare observations from the same boot. TAI is
+/// derived from the host wall clock but is not UNIX time. The clocks are read
+/// independently, not atomically.
+///
+/// Equality compares both readings, including whether the TAI reading is
+/// present. For a monotonic-only comparison, use [`Self::as_nanoseconds`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
-pub struct KernelTimestamp(u64);
+pub struct KernelTimestamp {
+    monotonic_ns: u64,
+    tai_ns: Option<u64>,
+}
 
 impl KernelTimestamp {
-    /// Creates a timestamp from a monotonic nanosecond value.
+    /// Creates a timestamp from a monotonic nanosecond value, without TAI.
     pub const fn from_nanoseconds(value: u64) -> Self {
-        Self(value)
+        Self {
+            monotonic_ns: value,
+            tai_ns: None,
+        }
     }
 
-    /// Returns the monotonic nanosecond value.
+    /// Adds the kernel's `CLOCK_TAI` reading to this observation timestamp.
+    ///
+    /// ```
+    /// use landlock_observability::event::KernelTimestamp;
+    ///
+    /// let timestamp = KernelTimestamp::from_nanoseconds(42)
+    ///     .with_tai_nanoseconds(1_800_000_037_000_000_000);
+    /// assert_eq!(timestamp.as_nanoseconds(), 42);
+    /// assert_eq!(timestamp.tai_nanoseconds(), Some(1_800_000_037_000_000_000));
+    /// ```
+    pub const fn with_tai_nanoseconds(mut self, value: u64) -> Self {
+        self.tai_ns = Some(value);
+        self
+    }
+
+    /// Returns the monotonic nanosecond value, excluding suspended time.
     pub const fn as_nanoseconds(self) -> u64 {
-        self.0
+        self.monotonic_ns
+    }
+
+    /// Returns the kernel's `CLOCK_TAI` reading in nanoseconds, if known.
+    ///
+    /// The kernel derives this from its realtime clock plus a configurable
+    /// offset. Converting to UNIX time requires the offset in effect when the
+    /// observation was sampled. This reading is not an ordering guarantee.
+    /// Collected observations include it; callers can omit it when building
+    /// their own observations.
+    pub const fn tai_nanoseconds(self) -> Option<u64> {
+        self.tai_ns
     }
 }
 

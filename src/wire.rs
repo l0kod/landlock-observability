@@ -13,8 +13,9 @@ use crate::event::{
     NetworkAccess, ObserveDomainCreatorEvent, ProcessId, ScopeAccess, ThreadId,
 };
 
-const RECORD_SIZE: usize = 352;
+pub(crate) const RECORD_SIZE: usize = 360;
 const TIMESTAMP_OFFSET: usize = 0;
+const TAI_OFFSET: usize = 352;
 const TYPE_OFFSET: usize = 8;
 const UNION_OFFSET: usize = 16;
 const COMM_SIZE: usize = 16;
@@ -336,7 +337,8 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
     let event_type = *data.get(TYPE_OFFSET).ok_or(DecodeError::Field {
         field: "event_type",
     })?;
-    let timestamp = KernelTimestamp::from_nanoseconds(u64_at(data, TIMESTAMP_OFFSET, "timestamp")?);
+    let timestamp = KernelTimestamp::from_nanoseconds(u64_at(data, TIMESTAMP_OFFSET, "timestamp")?)
+        .with_tai_nanoseconds(u64_at(data, TAI_OFFSET, "tai")?);
 
     let event = match event_type {
         CREATE_RULESET => Event::CreateRuleset(
@@ -382,7 +384,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
         ),
         CREATE_DOMAIN => {
             const PADDING: &str = "create_domain_padding";
-            if slice_at(data, 330, RECORD_SIZE - 330, PADDING)?
+            if slice_at(data, 330, 22, PADDING)?
                 .iter()
                 .any(|byte| *byte != 0)
             {
@@ -512,7 +514,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event, DecodeError> {
         ),
         OBSERVE_DOMAIN_CREATOR => {
             const PADDING: &str = "observe_domain_creator_padding";
-            if slice_at(data, 286, RECORD_SIZE - 286, PADDING)?
+            if slice_at(data, 286, 66, PADDING)?
                 .iter()
                 .any(|byte| *byte != 0)
             {
@@ -612,6 +614,11 @@ mod tests {
             .build()
     }
 
+    fn fixture_timestamp(monotonic_ns: u64) -> KernelTimestamp {
+        KernelTimestamp::from_nanoseconds(monotonic_ns)
+            .with_tai_nanoseconds(monotonic_ns + 0x0708_090A_0B0C)
+    }
+
     fn generic_timestamp<T: Observation>(observation: &T) -> KernelTimestamp {
         observation.timestamp()
     }
@@ -666,7 +673,7 @@ mod tests {
         let expected = [
             Event::CreateRuleset(
                 CreateRulesetEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x1100000000000001))
+                    .timestamp(fixture_timestamp(0x1100000000000001))
                     .ruleset_id(RulesetId::new(0xA100000000000001).unwrap())
                     .ruleset_version(0x1200000112000001)
                     .handled_fs(FilesystemAccess::from_bits(0x8000000080010005))
@@ -676,7 +683,7 @@ mod tests {
             ),
             Event::AddRulePathBeneath(
                 AddRulePathBeneathEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x2200000000000002))
+                    .timestamp(fixture_timestamp(0x2200000000000002))
                     .ruleset_id(RulesetId::new(0xA200000000000002).unwrap())
                     .ruleset_version(0x2300000223000002)
                     .access_rights(FilesystemAccess::from_bits(0x8000000080004006))
@@ -687,7 +694,7 @@ mod tests {
             ),
             Event::AddRuleNetPort(
                 AddRuleNetPortEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x3300000000000003))
+                    .timestamp(fixture_timestamp(0x3300000000000003))
                     .ruleset_id(RulesetId::new(0xA300000000000003).unwrap())
                     .ruleset_version(0x3400000334000003)
                     .access_rights(NetworkAccess::from_bits(0x8000000080000009))
@@ -696,7 +703,7 @@ mod tests {
             ),
             Event::CreateDomain(
                 CreateDomainEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x4400000000000004))
+                    .timestamp(fixture_timestamp(0x4400000000000004))
                     .ruleset_id(RulesetId::new(0xA400000000000004).unwrap())
                     .ruleset_version(0x4500000445000004)
                     .domain_id(DomainId::new(0xD400000000000004).unwrap())
@@ -709,7 +716,7 @@ mod tests {
             ),
             Event::DenyAccessFs(
                 DenyAccessFsEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x5500000000000005))
+                    .timestamp(fixture_timestamp(0x5500000000000005))
                     .context(context(
                         0xD000000000000005,
                         None,
@@ -728,7 +735,7 @@ mod tests {
             ),
             Event::DenyAccessNet(
                 DenyAccessNetEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x6600000000000006))
+                    .timestamp(fixture_timestamp(0x6600000000000006))
                     .context(context(
                         0xD000000000000006,
                         Some(0xA000000000000006),
@@ -746,7 +753,7 @@ mod tests {
             ),
             Event::DenyPtrace(
                 DenyPtraceEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x7700000000000007))
+                    .timestamp(fixture_timestamp(0x7700000000000007))
                     .context(context(
                         0xD000000000000007,
                         Some(0xA000000000000007),
@@ -763,7 +770,7 @@ mod tests {
             ),
             Event::DenyScopeSignal(
                 DenyScopeSignalEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x8800000000000008))
+                    .timestamp(fixture_timestamp(0x8800000000000008))
                     .context(context(
                         0xD000000000000008,
                         Some(0xA000000000000008),
@@ -782,7 +789,7 @@ mod tests {
             ),
             Event::DenyScopeAbstractUnixSocket(
                 DenyScopeAbstractUnixSocketEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0x9900000000000009))
+                    .timestamp(fixture_timestamp(0x9900000000000009))
                     .context(context(
                         0xD000000000000009,
                         Some(0xA000000000000009),
@@ -801,21 +808,21 @@ mod tests {
             ),
             Event::FreeDomain(
                 FreeDomainEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0xAA0000000000000A))
+                    .timestamp(fixture_timestamp(0xAA0000000000000A))
                     .domain_id(DomainId::new(0xDA0000000000000A).unwrap())
                     .denial_count(0xAB0000000000000A)
                     .build(),
             ),
             Event::FreeRuleset(
                 FreeRulesetEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0xBB0000000000000B))
+                    .timestamp(fixture_timestamp(0xBB0000000000000B))
                     .ruleset_id(RulesetId::new(0xAB0000000000000B).unwrap())
                     .ruleset_version(0xBC00000BBC00000B)
                     .build(),
             ),
             Event::EnforceDomain(
                 EnforceDomainEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0xCC0000000000000C))
+                    .timestamp(fixture_timestamp(0xCC0000000000000C))
                     .domain_id(DomainId::new(0xDC0000000000000C).unwrap())
                     .enforcing_tid(tid(0xCD00000C))
                     .complete(true)
@@ -825,7 +832,7 @@ mod tests {
             ),
             Event::ObserveDomainCreator(
                 ObserveDomainCreatorEvent::builder()
-                    .timestamp(KernelTimestamp::from_nanoseconds(0xDD0000000000000D))
+                    .timestamp(fixture_timestamp(0xDD0000000000000D))
                     .domain_id(DomainId::new(0xDE0000000000000D).unwrap())
                     .creator_uid(0x01234567)
                     .creator_exe(captured(b"/bin/creator\xff", false))

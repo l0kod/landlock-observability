@@ -1,6 +1,6 @@
 # Wire decoder fixtures
 
-These files represent thirteen logical 352-byte records that exercise every
+These files represent thirteen logical 360-byte records that exercise every
 private event-decoder variant. Each logical record is committed twice: the
 `-little-endian.bin` file contains the native scalar representation of a
 little-endian producer, and the `-big-endian.bin` file contains the equivalent

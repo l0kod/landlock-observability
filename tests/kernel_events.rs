@@ -26,13 +26,15 @@ use landlock::{
 use landlock_observability::collector::{Collector, CollectorConfig};
 use landlock_observability::event::{
     BlockerType, Denial, DenialContext, DomainId, DomainMembership, EnforceDomainEvent, Event,
-    FilesystemAccess, NetworkAccess, RulesetId, ScopeAccess, ThreadId,
+    FilesystemAccess, NetworkAccess, Observation, RulesetId, ScopeAccess, ThreadId,
 };
 use landlock_observability::privilege::Privileges;
 use landlock_observability::state::{DomainParent, LifecycleState, RulesetVersion, State};
 use nix::errno::Errno;
 use nix::mount::{mount, MsFlags};
+use nix::sys::time::TimeValLike;
 use nix::sys::{ptrace, signal};
+use nix::time::{clock_gettime, ClockId};
 use nix::unistd::Pid;
 use wait_timeout::ChildExt;
 
@@ -842,6 +844,33 @@ fn creator_details_test() -> Result<(), Box<dyn Error>> {
     )
 }
 
+fn clock_samples() -> Result<[u64; 2], Box<dyn Error>> {
+    Ok([
+        u64::try_from(clock_gettime(ClockId::CLOCK_MONOTONIC)?.num_nanoseconds())?,
+        u64::try_from(clock_gettime(ClockId::CLOCK_TAI)?.num_nanoseconds())?,
+    ])
+}
+
+fn assert_event_clocks(event: &impl Observation, before: [u64; 2], after: [u64; 2]) {
+    // The BPF fast clock reads need not agree exactly with clock_gettime.
+    const SLOP: u64 = 1_000_000_000;
+    let timestamp = event.timestamp();
+    for (index, reading) in [
+        timestamp.as_nanoseconds(),
+        timestamp.tai_nanoseconds().expect("missing TAI reading"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let range = before[index].saturating_sub(SLOP)..=after[index].saturating_add(SLOP);
+        assert_ne!(reading, 0, "missing clock reading {index}");
+        assert!(
+            range.contains(&reading),
+            "clock {index}: {reading} outside {range:?}"
+        );
+    }
+}
+
 fn late_creator_details_test(
     path: &std::path::Path,
     denier: &std::path::Path,
@@ -869,6 +898,7 @@ fn late_creator_details_test(
         return Err("late creator did not signal readiness".into());
     }
     let mut collector = RunningCollector::start(64)?;
+    let before = clock_samples()?;
     channel.write_all(&[1])?;
     assert!(wait_for_exit(&mut child, DEADLINE)?.success());
 
@@ -903,6 +933,7 @@ fn late_creator_details_test(
                 denials += 1;
             }
             Event::ObserveDomainCreator(event) if Some(event.domain_id()) == domain_id => {
+                assert_event_clocks(event, before, clock_samples()?);
                 assert_eq!(denials, 1, "expected the sample after the first denial");
                 samples += 1;
                 assert_eq!(event.creator_uid(), Some(nix::unistd::getuid().as_raw()));
@@ -936,6 +967,7 @@ fn late_creator_details_test(
 fn parent_test() -> Result<(), Box<dyn Error>> {
     let mut collector = RunningCollector::start(4096)?;
     let executable = env::current_exe()?;
+    let before = clock_samples()?;
     let mut child = Command::new(&executable)
         .arg("--ignored")
         .arg("--exact")
@@ -1051,12 +1083,14 @@ fn parent_test() -> Result<(), Box<dyn Error>> {
         }
     };
 
+    let after = clock_samples()?;
     let mut denial_counts = Vec::new();
     let mut state = State::new();
     for event in &events {
         let Some(kind) = correlated_event_kind(event, ruleset_id, domain_id)? else {
             continue;
         };
+        assert_event_clocks(event, before, after);
         state.apply(event);
         match kind {
             ExpectedEventKind::CreateRuleset => {

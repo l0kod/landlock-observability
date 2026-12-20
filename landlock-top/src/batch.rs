@@ -966,6 +966,29 @@ mod tests {
     }
 
     #[test]
+    fn batch_age_and_records_are_unchanged_across_a_tai_step() {
+        let mut batch = Batch::new();
+        let event = |seconds, tai_seconds: u64| {
+            Event::DenyAccessFs(
+                DenyAccessFsEvent::builder()
+                    .timestamp(timestamp(seconds).with_tai_nanoseconds(tai_seconds * 1_000_000_000))
+                    .context(context(0x10, None, seconds))
+                    .blockers_type(BlockerType::FS_ACCESS)
+                    .blockers_access(FilesystemAccess::from_bits(4))
+                    .device(1)
+                    .inode(2)
+                    .pathname(captured(b"/tmp/file"))
+                    .build(),
+            )
+        };
+        batch.process(&event(2, 1_800_000_120));
+        assert_eq!(batch.process(&event(67, 1_800_000_060)), [
+            "DENIAL type=FS domain=100000010 blockers=FS:read_file target=/tmp/file count=2 age=1m5s same_exec=1 logged=0",
+            "STATS domains=1/1 denials=2 (fs=2 net=0 ptrace=0 signal=0 abstract_unix=0)",
+        ]);
+    }
+
+    #[test]
     fn irrelevant_events_are_silent_and_stats_use_reconstructed_lifecycle() {
         let mut batch = Batch::new();
         let relational = Event::DenyScopeSignal(

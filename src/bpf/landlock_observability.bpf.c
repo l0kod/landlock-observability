@@ -34,6 +34,13 @@ static __always_inline void *alloc_event(void)
 	return event;
 }
 
+static __always_inline void
+capture_event_time(struct landlock_observability_event *ev)
+{
+	ev->timestamp_ns = bpf_ktime_get_ns();
+	ev->tai_ns = bpf_ktime_get_tai_ns();
+}
+
 static __always_inline void submit_event(void *ev)
 {
 	bpf_ringbuf_submit(ev, 0);
@@ -231,7 +238,7 @@ int BPF_PROG(handle_create_ruleset, const struct landlock_ruleset *ruleset)
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_CREATE_RULESET;
 	ev->create_ruleset.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->create_ruleset.ruleset_version = BPF_CORE_READ(ruleset, version);
@@ -257,7 +264,7 @@ int BPF_PROG(handle_add_rule_path_beneath,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_ADD_RULE_PATH_BENEATH;
 	ev->add_rule_path_beneath.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->add_rule_path_beneath.ruleset_version =
@@ -288,7 +295,7 @@ int BPF_PROG(handle_add_rule_net_port, const struct landlock_ruleset *ruleset,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_ADD_RULE_NET_PORT;
 	ev->add_rule_net_port.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->add_rule_net_port.ruleset_version = BPF_CORE_READ(ruleset, version);
@@ -348,7 +355,7 @@ submit_denial(struct landlock_observability_event *denial, __u64 domain_id,
 	if (!ev)
 		return;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_OBSERVE_DOMAIN_CREATOR;
 	ev->observe_domain_creator.domain_id = domain_id;
 	capture_creator_details(&ev->observe_domain_creator.uid,
@@ -373,7 +380,7 @@ int BPF_PROG(handle_create_domain, const struct landlock_domain *new_dom,
 		return 0;
 
 	hierarchy = BPF_CORE_READ(new_dom, hierarchy);
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_CREATE_DOMAIN;
 	ev->create_domain.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->create_domain.ruleset_version = BPF_CORE_READ(ruleset, version);
@@ -406,7 +413,7 @@ int BPF_PROG(handle_enforce_domain, const struct landlock_domain *domain,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_ENFORCE_DOMAIN;
 	ev->enforce_domain.domain_id = BPF_CORE_READ(domain, hierarchy, id);
 	/* The low 32 bits are the enforcing thread's TID. */
@@ -431,7 +438,7 @@ int BPF_PROG(handle_deny_access_fs, const struct landlock_hierarchy *hierarchy,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_ACCESS_FS;
 	fill_deny_header(&ev->deny_access_fs.domain_id,
 			 &ev->deny_access_fs.parent_id,
@@ -470,7 +477,7 @@ int BPF_PROG(handle_deny_access_net, const struct landlock_hierarchy *hierarchy,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_ACCESS_NET;
 	fill_deny_header(&ev->deny_access_net.domain_id,
 			 &ev->deny_access_net.parent_id,
@@ -500,7 +507,7 @@ int BPF_PROG(handle_deny_ptrace, const struct landlock_hierarchy *hierarchy,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_PTRACE;
 	fill_deny_header(&ev->deny_ptrace.domain_id, &ev->deny_ptrace.parent_id,
 			 &ev->deny_ptrace.creator_tgid,
@@ -530,7 +537,7 @@ int BPF_PROG(handle_deny_scope_signal,
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_SCOPE_SIGNAL;
 	fill_deny_header(&ev->deny_scope_signal.domain_id,
 			 &ev->deny_scope_signal.parent_id,
@@ -568,7 +575,7 @@ int BPF_PROG(handle_deny_scope_abstract_unix_socket,
 		return 0;
 	}
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_DENY_SCOPE_ABSTRACT_UNIX_SOCKET;
 	fill_deny_header(&ev->deny_scope_abstract_unix_socket.domain_id,
 			 &ev->deny_scope_abstract_unix_socket.parent_id,
@@ -597,7 +604,7 @@ int BPF_PROG(handle_free_domain, const struct landlock_hierarchy *hierarchy)
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_FREE_DOMAIN;
 	ev->free_domain.domain_id = BPF_CORE_READ(hierarchy, id);
 	ev->free_domain.denials = BPF_CORE_READ(hierarchy, num_denials.counter);
@@ -614,7 +621,7 @@ int BPF_PROG(handle_free_ruleset, const struct landlock_ruleset *ruleset)
 	if (!ev)
 		return 0;
 
-	ev->timestamp_ns = bpf_ktime_get_ns();
+	capture_event_time(ev);
 	ev->type = EVENT_FREE_RULESET;
 	ev->free_ruleset.ruleset_id = BPF_CORE_READ(ruleset, id);
 	ev->free_ruleset.ruleset_version = BPF_CORE_READ(ruleset, version);

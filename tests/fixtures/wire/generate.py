@@ -11,12 +11,13 @@ import argparse
 import struct
 from pathlib import Path
 
-SIZE = 352
+SIZE = 360
 
 
 def record(kind: int, timestamp: int, byte_order: str) -> bytearray:
     data = bytearray(SIZE)
     struct.pack_into(f"{byte_order}Q", data, 0, timestamp)
+    struct.pack_into(f"{byte_order}Q", data, 352, timestamp + 0x0708_090A_0B0C)
     data[8] = kind
     return data
 
