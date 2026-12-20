@@ -694,6 +694,7 @@ fn detail_lines(
     height: usize,
 ) -> Vec<Line<'static>> {
     let mut fields = Vec::<DetailField>::new();
+    let mut calendar_fields = 0..0;
     let mut creator_domain = None;
     let mut creator_at = None;
     match app.selected.as_ref() {
@@ -721,11 +722,13 @@ fn detail_lines(
                         .map_or_else(|| "?".into(), |ruleset| ruleset.to_string()),
                     theme::normal(),
                 ));
+                let calendar_start = fields.len();
                 fields.push((
                     "Created: ".into(),
-                    format::timestamp(domain.creation_timestamp()),
+                    format::timestamp(model.clock, domain.creation_timestamp()),
                     theme::normal(),
                 ));
+                calendar_fields = calendar_start..fields.len();
                 creator_at = Some(fields.len());
                 creator_domain = Some(domain);
                 fields.push((
@@ -784,16 +787,18 @@ fn detail_lines(
                     entry.occurrence_count().to_string(),
                     theme::normal(),
                 ));
+                let calendar_start = fields.len();
                 fields.push((
                     "First seen: ".into(),
-                    format!("{}ns", entry.first_timestamp().as_nanoseconds()),
+                    format::timestamp(model.clock, Some(entry.first_timestamp())),
                     theme::normal(),
                 ));
                 fields.push((
                     "Latest seen: ".into(),
-                    format!("{}ns", entry.latest_timestamp().as_nanoseconds()),
+                    format::timestamp(model.clock, Some(entry.latest_timestamp())),
                     theme::normal(),
                 ));
+                calendar_fields = calendar_start..fields.len();
                 fields.push((
                     "same_exec: ".into(),
                     entry.same_exec().to_string(),
@@ -890,11 +895,35 @@ fn detail_lines(
     }
     let mut lines = Vec::new();
     let mut creator_line = 0;
+    let mut creation_continuation = Vec::new();
     for (index, field) in fields.into_iter().enumerate() {
         if creator_at == Some(index) {
             creator_line = lines.len();
         }
-        append_detail_field(&mut lines, field, width, None);
+        if calendar_fields.contains(&index) {
+            let mut rows = calendar_lines(field, width);
+            if creator_at.is_some() && rows.len() > 1 {
+                // Keep one row until we know the warning and shortcut fit.
+                creation_continuation = rows;
+                append_detail_field(
+                    &mut lines,
+                    ("Created: ".into(), "…".into(), theme::normal()),
+                    width,
+                    None,
+                );
+            } else {
+                lines.append(&mut rows);
+            }
+        } else {
+            append_detail_field(&mut lines, field, width, None);
+        }
+    }
+    if let Some(creation_line) = creator_line.checked_sub(1) {
+        let extra = creation_continuation.len().saturating_sub(1);
+        if !creation_continuation.is_empty() && extra <= height.saturating_sub(lines.len()) {
+            lines.splice(creation_line..creator_line, creation_continuation);
+            creator_line = creator_line.saturating_add(extra);
+        }
     }
     let creator_budget = height.saturating_sub(lines.len());
     let Some(domain) = creator_domain.filter(|_| creator_budget > 0) else {
@@ -984,6 +1013,45 @@ fn detail_lines(
         lines.extend(creator_lines);
     }
     lines
+}
+
+// Calendar dates are ASCII with fixed-width components. Wrap between
+// components, keeping the numeric UTC offset intact.
+fn calendar_lines((label, value, style): DetailField, width: usize) -> Vec<Line<'static>> {
+    let indent = 4.min(width.saturating_sub(10));
+    let mut room = width.saturating_sub(label.len());
+    let mut part = String::new();
+    let mut lines = Vec::new();
+    for word in value.split_ascii_whitespace() {
+        let needed = word.len().saturating_add(usize::from(!part.is_empty()));
+        if needed > room.saturating_sub(part.len()) {
+            lines.push(std::mem::take(&mut part));
+            room = width.saturating_sub(indent);
+        }
+        if word.len() > room.saturating_sub(part.len()) {
+            part.push('…');
+            break;
+        }
+        if !part.is_empty() {
+            part.push(' ');
+        }
+        part.push_str(word);
+    }
+    lines.push(part);
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, part)| {
+            if index == 0 {
+                Line::from(vec![
+                    Span::styled(label.clone(), theme::heading()),
+                    Span::styled(part, style),
+                ])
+            } else {
+                Line::from(Span::styled(format!("{}{part}", " ".repeat(indent)), style))
+            }
+        })
+        .collect()
 }
 
 fn compact_creator_label<'a>(label: &'a str, value: &str, width: usize) -> &'a str {
@@ -1176,6 +1244,8 @@ mod tests {
     };
     use ratatui::{backend::TestBackend, Terminal};
 
+    use crate::tui::clock::ClockAnchor;
+
     fn pid(value: u32) -> ProcessId {
         ProcessId::new(value).unwrap()
     }
@@ -1195,9 +1265,25 @@ mod tests {
     }
 
     fn denial_at(domain_offset: u64, count: u64, timestamp: u64, inode: u64, path: &[u8]) -> Event {
+        denial_with_timestamp(
+            domain_offset,
+            count,
+            KernelTimestamp::from_nanoseconds(timestamp),
+            inode,
+            path,
+        )
+    }
+
+    fn denial_with_timestamp(
+        domain_offset: u64,
+        count: u64,
+        timestamp: KernelTimestamp,
+        inode: u64,
+        path: &[u8],
+    ) -> Event {
         Event::DenyAccessFs(
             DenyAccessFsEvent::builder()
-                .timestamp(KernelTimestamp::from_nanoseconds(timestamp))
+                .timestamp(timestamp)
                 .context(
                     DenialContext::builder()
                         .hierarchy(
@@ -1510,6 +1596,7 @@ mod tests {
     #[test]
     fn late_creator_fields_are_shown_without_creation_time() {
         let mut model = ObservationModel::new();
+        model.clock = Some(ClockAnchor::from_tai_offset(37));
         let id = DomainId::new(MIN_LANDLOCK_ID + 7).unwrap();
         model.observe(&denial(7, 1, 10, 1));
         let mut app = App::new();
@@ -1566,12 +1653,84 @@ mod tests {
     }
 
     #[test]
+    fn denial_detail_dates_keep_ingestion_order() {
+        const CHILD: &str = "LANDLOCK_TOP_TEST_DENIAL_DATES_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tui::ui::tests::denial_detail_dates_keep_ingestion_order",
+                ])
+                .env(CHILD, "1")
+                .env("TZ", "UTC0")
+                .output()
+                .unwrap();
+            let transcript = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && transcript.contains("1 passed"),
+                "{transcript}"
+            );
+            return;
+        }
+        let mut model = ObservationModel::new();
+        let first =
+            KernelTimestamp::from_nanoseconds(6).with_tai_nanoseconds(1_800_000_049_000_000_000);
+        let latest =
+            KernelTimestamp::from_nanoseconds(4).with_tai_nanoseconds(1_799_999_749_000_000_000);
+        for (count, timestamp) in [(1, first), (2, latest)] {
+            model.observe(&denial_with_timestamp(7, count, timestamp, 1, b"/p/1"));
+        }
+        let key = model.denials.entries().next().unwrap().key();
+        let mut app = App::new();
+        app.set_tab(Tab::Denials);
+        app.selected = Some(RowKind::Denial(key.clone()));
+        app.detail = true;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let anchor = ClockAnchor::from_tai_offset(37);
+        for (clock, first, latest) in [
+            (None, "First seen: ?", "Latest seen: ?"),
+            (
+                Some(anchor),
+                "First seen: 2027-01-15 08:00:12 +0000",
+                "Latest seen: 2027-01-15 07:55:12 +0000",
+            ),
+        ] {
+            model.clock = clock;
+            terminal
+                .draw(|frame| draw(frame, &mut app, &model))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (4..22)
+                .map(|y| {
+                    (33..79)
+                        .filter_map(|x| buffer.cell((x, y)))
+                        .map(|cell| cell.symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(rows.iter().any(|row| row.trim() == first));
+            assert!(rows.iter().any(|row| row.trim() == latest));
+        }
+        let narrow = detail_lines(&app, &model, 20, 24)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(narrow.iter().any(|line| line.trim() == "08:00:12 +0000"));
+        assert!(narrow.iter().any(|line| line.trim() == "07:55:12 +0000"));
+    }
+
+    #[test]
     fn creator_fields_keep_order_escaping_and_unknowns_for_both_domain_rows() {
         let mut model = ObservationModel::new();
+        let anchor = ClockAnchor::from_tai_offset(37);
+        model.clock = Some(anchor);
+        let timestamp =
+            KernelTimestamp::from_nanoseconds(9).with_tai_nanoseconds(1_800_000_045_000_000_000);
+        let created = format!("Created: {}", anchor.format(timestamp).unwrap());
         let domain = (MIN_LANDLOCK_ID + 7, MIN_LANDLOCK_ID + 8);
         let create = |domain| {
             CreateDomainEvent::builder()
-                .timestamp(KernelTimestamp::from_nanoseconds(9))
+                .timestamp(timestamp)
                 .ruleset_id(RulesetId::new(MIN_LANDLOCK_ID + 9).unwrap())
                 .ruleset_version(0)
                 .domain_id(DomainId::new(domain).unwrap())
@@ -1655,7 +1814,7 @@ mod tests {
                     .position(|row| row.contains(content))
                     .unwrap()
             };
-            assert_eq!(line("Created:") + 1, line("Creator comm: worker\\u{1b}"));
+            assert_eq!(line(&created) + 1, line("Creator comm: worker\\u{1b}"),);
             assert!(line("Creator comm:") < line("Creator exe:"));
             assert!(line("Creator exe:") < line("…"));
             assert!(line("…") < line("Creator PID: 42"));
@@ -1667,6 +1826,28 @@ mod tests {
 
         let mut app = App::new();
         app.selected = Some(RowKind::Domain(DomainId::new(domain.1).unwrap()));
+        for selected in [
+            app.selected.clone().unwrap(),
+            RowKind::DenialDomain(DomainId::new(domain.1).unwrap()),
+        ] {
+            app.selected = Some(selected);
+            let mut terminal = Terminal::new(TestBackend::new(35, 10)).unwrap();
+            terminal
+                .draw(|frame| draw_detail(frame, frame.area(), &app, &model))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows = (1..9)
+                .map(|y| {
+                    (1..34)
+                        .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                rows.iter().any(|row| row.trim() == "[Enter] View ruleset"),
+                "{rows:?}"
+            );
+        }
         let missing = detail_lines(&app, &model, 80, 24)
             .iter()
             .map(ToString::to_string)

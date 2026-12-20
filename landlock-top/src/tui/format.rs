@@ -138,8 +138,14 @@ pub(super) fn scope(value: ScopeAccess) -> String {
     format!("Scope: {}", scope_rights(value))
 }
 
-pub(super) fn timestamp(value: Option<KernelTimestamp>) -> String {
-    value.map_or_else(|| "?".to_owned(), |v| format!("{}ns", v.as_nanoseconds()))
+pub(super) fn timestamp(
+    anchor: Option<super::clock::ClockAnchor>,
+    value: Option<KernelTimestamp>,
+) -> String {
+    anchor
+        .zip(value)
+        .and_then(|(anchor, timestamp)| anchor.format(timestamp))
+        .unwrap_or_else(|| "?".to_owned())
 }
 
 pub(super) fn display_width(text: &str) -> usize {

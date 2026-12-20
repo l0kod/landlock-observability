@@ -70,11 +70,26 @@ reuses ratatui's terminal-cell measurements, stays on UTF-8 character
 boundaries, and computes selected-row continuation indentation from the actual
 prefix width when the detail pane narrows the list.
 
-Recency styling is based on the newest kernel timestamp seen, with bands below
-1, 5, and 30 seconds. All captured strings are escaped before display, and long
-values wrap at comma-space, slash, or space boundaries with indented
-continuations. Creator values and values containing an escaped literal
-ellipsis instead fill available columns without splitting escapes or graphemes.
+Creation and denial details show local date and time with a numeric UTC offset,
+for example `2027-01-15 09:00:12 +0100`. The offset is for the event's date,
+so it distinguishes the repeated hour when daylight saving ends. The display
+uses UTC (`+0000`) if the local representation is unavailable, including for
+historical UTC offsets with sub-minute precision. On narrow panes dates wrap
+between components; the creation date will not displace the enforcement warning
+or ruleset shortcut.
+
+These times are derived from the event's kernel TAI reading, so they include
+suspend and follow wall-clock steps. The monitor reads the kernel's TAI offset
+at startup. If that offset changes during a session (for example, at a leap
+second), restart the monitor to use the new offset. Samples taken during a
+clock update can also be imprecise. `?` means the event time cannot be shown.
+
+Recency styling still uses monotonic kernel time, which excludes suspend, with
+bands below 1, 5, and 30 seconds relative to the newest timestamp seen. All
+captured strings are escaped before display, and long values wrap at comma-space,
+slash, or space boundaries with indented continuations. Creator values and
+values containing an escaped literal ellipsis instead fill available columns
+without splitting escapes or graphemes.
 
 Domain details show the historical creator command, executable, PID, and UID
 in both Domains and Denials. The PID is the recorded TGID, not a link to a
