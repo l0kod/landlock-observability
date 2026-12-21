@@ -7,9 +7,10 @@ use landlock_observability::event::{
 use ratatui::style::Style;
 use ratatui::text::Span;
 
-mod escaped;
+mod wrapping;
 
-pub(super) use escaped::wrap as wrap_escaped;
+pub(super) use wrapping::display_width;
+use wrapping::Boundaries;
 
 pub(super) fn escape<K: CapturedBytesOrigin>(value: &CapturedBytes<K>) -> String {
     value.to_string()
@@ -148,81 +149,64 @@ pub(super) fn timestamp(
         .unwrap_or_else(|| "?".to_owned())
 }
 
-pub(super) fn display_width(text: &str) -> usize {
-    Span::raw(text).width()
-}
-
-fn contains_escaped_ellipsis(text: &str) -> bool {
+fn wrap_boundaries(text: &str) -> Boundaries {
     const ELLIPSIS_ESCAPE: &str = r"\u{2026}";
-    text.contains(ELLIPSIS_ESCAPE) && escaped::contains_escape(text, ELLIPSIS_ESCAPE)
+    if text.contains(ELLIPSIS_ESCAPE) && wrapping::contains_escape(text, ELLIPSIS_ESCAPE) {
+        Boundaries::Escapes
+    } else {
+        Boundaries::Graphemes
+    }
 }
 
 pub(super) fn continuation_indent(text: &str, width: usize, indent: usize) -> usize {
-    if contains_escaped_ellipsis(text) {
+    match wrap_boundaries(text) {
         // Indentation must not crowd out an escape that fits in the pane.
-        indent.min(width.saturating_sub(escaped::widest_unit(text)))
-    } else {
-        indent
+        Boundaries::Escapes => indent.min(width.saturating_sub(wrapping::widest_escape_unit(text))),
+        Boundaries::Graphemes => indent,
     }
 }
 
 pub(super) fn wrap_list(text: &str, width: usize, continuation_width: usize) -> Vec<String> {
-    if contains_escaped_ellipsis(text) {
-        return escaped::wrap_list(text, width, continuation_width);
-    }
-    wrap(text, width, continuation_width)
+    wrapping::wrap(
+        text,
+        width,
+        continuation_width,
+        usize::MAX,
+        wrap_boundaries(text),
+        true,
+    )
 }
 
 pub(super) fn wrap(text: &str, first_width: usize, continuation_width: usize) -> Vec<String> {
-    if contains_escaped_ellipsis(text) {
-        return escaped::wrap(text, first_width, continuation_width, usize::MAX);
-    }
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let mut remaining = text;
-    let mut width = first_width.max(1);
-    let mut output = Vec::new();
-    while display_width(remaining) > width {
-        let mut used_width = 0_usize;
-        let mut byte_limit = 0_usize;
-        for (index, character) in remaining.char_indices() {
-            let mut encoded = [0; 4];
-            let character_width = display_width(character.encode_utf8(&mut encoded));
-            let character_end = index
-                .saturating_add(character.len_utf8())
-                .min(remaining.len());
-            if used_width.saturating_add(character_width) > width {
-                if byte_limit == 0 {
-                    byte_limit = character_end;
-                }
-                break;
-            }
-            used_width = used_width.saturating_add(character_width);
-            byte_limit = character_end;
-        }
-        let candidate = remaining.get(..byte_limit).unwrap_or(remaining);
-        // These ASCII separators and their ASCII suffixes preserve UTF-8
-        // boundaries; checked slicing keeps future separator changes total.
-        let split = candidate
-            .rfind(", ")
-            .and_then(|index| index.checked_add(2))
-            .or_else(|| candidate.rfind('/').and_then(|index| index.checked_add(1)))
-            .or_else(|| candidate.rfind(' ').and_then(|index| index.checked_add(1)))
-            .filter(|index| *index != 0)
-            .unwrap_or(byte_limit);
-        let (current, rest) = remaining.split_at_checked(split).unwrap_or((remaining, ""));
-        output.push(current.to_owned());
-        remaining = rest;
-        width = continuation_width.max(1);
-    }
-    output.push(remaining.to_owned());
-    output
+    let boundaries = wrap_boundaries(text);
+    wrapping::wrap(
+        text,
+        first_width,
+        continuation_width,
+        usize::MAX,
+        boundaries,
+        matches!(boundaries, Boundaries::Graphemes),
+    )
+}
+
+pub(super) fn wrap_escaped(
+    text: &str,
+    first_width: usize,
+    continuation_width: usize,
+    rows: usize,
+) -> Vec<String> {
+    wrapping::wrap(
+        text,
+        first_width,
+        continuation_width,
+        rows,
+        Boundaries::Escapes,
+        false,
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::escaped::shorten as shorten_escaped;
     use super::*;
     use landlock_observability::event::CapturedPath;
 
@@ -233,8 +217,9 @@ mod tests {
         assert_eq!(wrap_escaped("/abcdefghijklmn", 8, 8, 1), ["/abcdef…"]);
         assert_eq!(wrap_escaped(r"\u{1b}a", 5, 6, 2), ["", "…"]);
         assert_eq!(wrap_escaped("?", 0, 10, 2), ["", "?"]);
-        assert_eq!(shorten_escaped(r"\xff\xff", 8), r"\xff…");
-        assert_eq!(shorten_escaped(r"\\x", 2), "…");
+        assert_eq!(wrap_escaped(r"\xff\xff", 8, 8, 1), [r"\xff\xff"]);
+        assert_eq!(wrap_escaped(r"\xff\xff", 7, 7, 1), [r"\xff…"]);
+        assert_eq!(wrap_escaped(r"\\x", 2, 2, 1), ["…"]);
     }
 
     #[test]
@@ -248,7 +233,7 @@ mod tests {
                 .unwrap();
         let escaped = escape(&path);
         assert_eq!(wrap_escaped(&escaped, 4, 4, 2), ["…"]);
-        let shortened = shorten_escaped(&escaped, 5);
+        let shortened = wrap_escaped(&escaped, 5, 5, 1).concat();
         let mut terminal = Terminal::new(TestBackend::new(5, 1)).unwrap();
         terminal
             .draw(|frame| frame.render_widget(Paragraph::new(shortened), frame.area()))
@@ -317,7 +302,6 @@ mod tests {
         let escaped = escape(&path);
         assert_eq!(escaped, "\u{0d4e}\\xff");
         assert_eq!(wrap_escaped(&escaped, 3, 4, 1), ["…"]);
-        assert_eq!(shorten_escaped(&escaped, 3), "…");
     }
 
     #[test]
@@ -389,7 +373,7 @@ mod tests {
         assert_eq!(wrap(&path, 7, 7), ["prefix/", "…"]);
         let name = CapturedAbstractUnixSocketName::new("…".as_bytes().to_vec(), false).unwrap();
         assert_eq!(wrap(&escape(&name), 8, 8), ["@", r"\u{2026}"]);
-        assert!(!escaped::contains_escape(r"\\u{2026}", r"\u{2026}"));
+        assert!(!wrapping::contains_escape(r"\\u{2026}", r"\u{2026}"));
         for (columns, expected) in [(0, ""), (7, "…"), (8, r"\u{2026}"), (9, r"\u{2026}")] {
             assert_eq!(wrap(r"\u{2026}", columns, columns), [expected]);
         }
@@ -453,9 +437,19 @@ mod tests {
     }
 
     #[test]
-    fn last_escaped_row_uses_the_rendered_width() {
-        use super::escaped::wrap as wrap_escaped;
+    fn wrapping_keeps_multicodepoint_emoji_in_one_cell_symbol() {
+        for emoji in ["👍🏽", "❤️", "🇫🇷"] {
+            let value = format!("{emoji}X");
+            let captured = CapturedPath::new(value.into_bytes(), false).unwrap();
+            let escaped = escape(&captured);
+            let expected = vec![vec![emoji, " "], vec!["X", " "]];
+            assert_eq!(render_rows(2, wrap_list(&escaped, 2, 2)), expected);
+            assert_eq!(render_rows(2, wrap_escaped(&escaped, 2, 2, 2)), expected);
+        }
+    }
 
+    #[test]
+    fn last_escaped_row_uses_the_rendered_width() {
         let captured = CapturedPath::new("لا…".as_bytes().to_vec(), false).unwrap();
         let escaped = escape(&captured);
         assert_eq!(
@@ -477,7 +471,7 @@ mod tests {
         assert_eq!(wrap("/long/path/name", 10, 8), ["/long/", "path/", "name"]);
         assert_eq!(wrap("éééé", 2, 2), ["éé", "éé"]);
         assert_eq!(wrap("界界", 2, 2), ["界", "界"]);
-        assert_eq!(wrap("界x", 1, 1), ["界", "x"]);
+        assert_eq!(wrap("界x", 1, 1), ["…", "x"]);
         assert_eq!(wrap("🔕x", 2, 2), ["🔕", "x"]);
         assert_eq!(wrap("🔔x", 2, 2), ["🔔", "x"]);
         assert_eq!(wrap("abcdef", 3, 2), ["abc", "de", "f"]);

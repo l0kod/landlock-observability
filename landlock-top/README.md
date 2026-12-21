@@ -66,9 +66,9 @@ The visibility column reserves two terminal cells. Its `🔔` and `🔕` constan
 are default-presentation, two-cell emoji, and tests enforce that width so a
 maintainer can safely replace either with a similar marker. Detail panes repeat
 the marker before the explicit `audit-visible` or `trace-only` text. Wrapping
-reuses ratatui's terminal-cell measurements, stays on UTF-8 character
-boundaries, and computes selected-row continuation indentation from the actual
-prefix width when the detail pane narrows the list.
+uses ratatui's grapheme cell widths, so it does not split a multi-code-point
+emoji. Selected-row continuation indentation follows the actual prefix width
+when the detail pane narrows the list.
 
 Creation and denial details show local date and time with a numeric UTC offset,
 for example `2027-01-15 09:00:12 +0100`. The offset is for the event's date,
